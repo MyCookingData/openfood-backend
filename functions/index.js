@@ -79,26 +79,20 @@ exports.captureOrderPayment = functions.https.onCall(async (data, context) => {
         }
 
         const paymentIntentId = orderDoc.data().stripePaymentIntentId;
-        
-        let intentId = paymentIntentId || "mock_intent";
-
-        // Capturer le paiement Stripe réel uniquement si ce n'est pas un mock
-        if (paymentIntentId && !paymentIntentId.includes("mock") && functions.config().stripe && functions.config().stripe.secret) {
-            try {
-                const intent = await stripe.paymentIntents.capture(paymentIntentId);
-                intentId = intent.id;
-            } catch (stripeErr) {
-                console.warn("Stripe capture warning (bypassed in test mode):", stripeErr.message);
-            }
+        if (!paymentIntentId) {
+            throw new functions.https.HttpsError("failed-precondition", "No stripePaymentIntentId found on order.");
         }
 
-        // Mettre à jour la commande
+        // Capturer le paiement sur Stripe
+        const intent = await stripe.paymentIntents.capture(paymentIntentId);
+
+        // Mettre à jour la commande une fois la capture confirmée
         await orderRef.update({
             paymentStatus: "captured",
             status: 1, // En Préparation
         });
 
-        return { success: true, intentId: intentId };
+        return { success: true, intentId: intent.id };
 
     } catch (error) {
         console.error("Error capturing payment:", error);
@@ -125,17 +119,12 @@ exports.cancelOrderPayment = functions.https.onCall(async (data, context) => {
         }
 
         const paymentIntentId = orderDoc.data().stripePaymentIntentId;
-        
-        let intentId = paymentIntentId || "mock_intent";
-
-        if (paymentIntentId && !paymentIntentId.includes("mock") && functions.config().stripe && functions.config().stripe.secret) {
-            try {
-                const intent = await stripe.paymentIntents.cancel(paymentIntentId);
-                intentId = intent.id;
-            } catch (stripeErr) {
-                console.warn("Stripe cancel warning (bypassed in test mode):", stripeErr.message);
-            }
+        if (!paymentIntentId) {
+            throw new functions.https.HttpsError("failed-precondition", "No stripePaymentIntentId found on order.");
         }
+
+        // Annuler le paiement sur Stripe
+        const intent = await stripe.paymentIntents.cancel(paymentIntentId);
 
         // Mettre à jour la commande
         await orderRef.update({
@@ -143,7 +132,7 @@ exports.cancelOrderPayment = functions.https.onCall(async (data, context) => {
             status: 4, // 4 = Annulé
         });
 
-        return { success: true, intentId: intentId };
+        return { success: true, intentId: intent.id };
 
     } catch (error) {
         console.error("Error canceling payment:", error);
