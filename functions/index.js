@@ -197,7 +197,7 @@ exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdat
             };
             
             await admin.messaging().send(message);
-            console.log(`Notification envoyǸe avec succs  l'utilisateur ${userId} pour la commande ${context.params.orderId}`);
+            console.log(`Notification envoyée avec succès à l'utilisateur ${userId} pour la commande ${context.params.orderId}`);
         }
         
         return null;
@@ -206,3 +206,47 @@ exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdat
         return null;
     }
 });
+
+/**
+ * 5. sendVerificationEmail (Callable)
+ * Envoie un email de vérification HTML personnalisé via OVH SMTP (noreply@openfood.fr).
+ */
+const { sendCustomVerificationEmail } = require("./mail_service");
+
+exports.sendVerificationEmail = functions.https.onCall(async (data, context) => {
+    const email = data.email || (context.auth ? context.auth.token.email : null);
+    const displayName = data.displayName || (context.auth ? context.auth.token.name : null);
+
+    if (!email) {
+        throw new functions.https.HttpsError("invalid-argument", "Une adresse e-mail valide est requise.");
+    }
+
+    try {
+        const result = await sendCustomVerificationEmail(email, displayName);
+        return { success: true, messageId: result.messageId };
+    } catch (error) {
+        console.error("Erreur lors de l'envoi de l'email personnalisé:", error);
+        throw new functions.https.HttpsError("internal", error.message);
+    }
+});
+
+/**
+ * 6. onUserCreatedSendVerification (Auth Trigger)
+ * Déclenché automatiquement lors de la création d'un utilisateur Firebase Auth.
+ */
+exports.onUserCreatedSendVerification = functions.auth.user().onCreate(async (user) => {
+    if (!user.email) return null;
+    
+    // Si l'utilisateur est déjà vérifié (ex: OAuth ou login par téléphone), on ne renvoie rien
+    if (user.emailVerified) return null;
+
+    try {
+        await sendCustomVerificationEmail(user.email, user.displayName);
+        console.log(`Email de bienvenue et validation envoyé automatiquement à ${user.email}`);
+        return null;
+    } catch (error) {
+        console.error("Erreur lors de l'envoi automatique de l'email de bienvenue:", error);
+        return null;
+    }
+});
+
