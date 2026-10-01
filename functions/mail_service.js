@@ -1,15 +1,22 @@
 const nodemailer = require('nodemailer');
 const admin = require('firebase-admin');
+const functions = require('firebase-functions');
 
-const transporter = nodemailer.createTransport({
-    host: 'ssl0.ovh.net',
-    port: 465,
-    secure: true,
-    auth: {
-        user: 'noreply@openfood.fr',
-        pass: 'Open97222@',
-    },
-});
+function getSmtpTransporter() {
+    const smtpConfig = (functions.config && functions.config().ovh) ? functions.config().ovh : {};
+    const smtpUser = smtpConfig.smtp_user || process.env.OVH_SMTP_USER || 'noreply@openfood.fr';
+    const smtpPass = smtpConfig.smtp_pass || process.env.OVH_SMTP_PASS || '';
+
+    return nodemailer.createTransport({
+        host: 'ssl0.ovh.net',
+        port: 465,
+        secure: true,
+        auth: {
+            user: smtpUser,
+            pass: smtpPass,
+        },
+    });
+}
 
 function getVerificationEmailHtml(name, verificationLink) {
     const greeting = name ? `Bonjour <strong>${name}</strong>,` : 'Bonjour,';
@@ -105,6 +112,7 @@ async function sendCustomVerificationEmail(email, displayName) {
         html: html,
     };
 
+    const transporter = getSmtpTransporter();
     const info = await transporter.sendMail(mailOptions);
     console.log(`Email de confirmation envoyé à ${email} (MessageId: ${info.messageId})`);
     return { success: true, messageId: info.messageId };

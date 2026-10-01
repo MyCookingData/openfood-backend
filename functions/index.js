@@ -1,30 +1,31 @@
 const functions = require("firebase-functions");
 const admin = require("firebase-admin");
-const stripe = require("stripe")(functions.config().stripe ? functions.config().stripe.secret : "sk_test_PLACEHOLDER"); // Use env or config for Stripe Secret Key
+const stripe = require("stripe")(functions.config().stripe ? functions.config().stripe.secret : (process.env.STRIPE_SECRET_KEY || "sk_test_PLACEHOLDER"));
+const { sendCustomVerificationEmail } = require("./mail_service");
 
 admin.initializeApp();
 
 /**
  * 1. createOrderPaymentIntent
  * Crée un PaymentIntent avec capture manuelle et destination de transfert vers le compte du restaurant.
+ * Requiert une session authentifiée.
  */
 exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) => {
-    // Vérification basique de l'authentification (si applicable)
-    // if (!context.auth) {
-    //     throw new functions.https.HttpsError("unauthenticated", "User must be logged in.");
-    // }
+    if (!context.auth) {
+        throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour initier un paiement.");
+    }
 
     const { restaurantId, amount } = data;
 
-    if (!restaurantId || !amount) {
-        throw new functions.https.HttpsError("invalid-argument", "restaurantId and amount are required.");
+    if (!restaurantId || typeof amount !== "number" || amount <= 0 || amount > 10000) {
+        throw new functions.https.HttpsError("invalid-argument", "restaurantId et un montant valide sont requis.");
     }
 
     try {
         // Récupérer le stripeAccountId du restaurant
         const restaurantDoc = await admin.firestore().collection("restaurants").doc(restaurantId).get();
         if (!restaurantDoc.exists) {
-            throw new functions.https.HttpsError("not-found", "Restaurant not found.");
+            throw new functions.https.HttpsError("not-found", "Restaurant non trouvé.");
         }
 
         const stripeAccountId = restaurantDoc.data().stripeAccountId;
@@ -34,16 +35,20 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             amount: Math.round(amount * 100), // Stripe attend des centimes
             currency: "eur",
             capture_method: "manual",
+            metadata: {
+                userId: context.auth.uid,
+                restaurantId: restaurantId,
+            },
         };
 
-        // Si le restaurant a lié son compte Stripe, on configure le routage
-        if (stripeAccountId && stripeAccountId.trim() !== '') {
+        // Si le restaurant a lié son compte Stripe Connect, on configure le routage
+        if (stripeAccountId && stripeAccountId.trim() !== "") {
             intentParams = {
                 ...intentParams,
                 on_behalf_of: stripeAccountId,
                 transfer_data: {
                     destination: stripeAccountId,
-                }
+                },
             };
         }
 
@@ -61,13 +66,52 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
 });
 
 /**
+ * Helper de vérification d'autorisation pour une commande
+ */
+async function verifyOrderPermission(callerUid, callerToken, orderData, allowClient = false) {
+    // 1. Vérification Admin
+    const userDoc = await admin.firestore().collection("users").doc(callerUid).get();
+    const userData = userDoc.exists ? userDoc.data() : {};
+    if (userData.role === "admin" || (callerToken && callerToken.role === "admin")) {
+        return { authorized: true, role: "admin" };
+    }
+
+    // 2. Vérification Client (pour annulation)
+    if (allowClient && orderData.userId === callerUid) {
+        return { authorized: true, role: "client" };
+    }
+
+    // 3. Vérification Restaurant
+    if (userData.restaurantId && userData.restaurantId === orderData.restaurantId) {
+        return { authorized: true, role: "restaurateur" };
+    }
+
+    if (orderData.restaurantId) {
+        const restoDoc = await admin.firestore().collection("restaurants").doc(orderData.restaurantId).get();
+        if (restoDoc.exists) {
+            const restoData = restoDoc.data();
+            if (restoData.ownerId === callerUid || restoData.userId === callerUid) {
+                return { authorized: true, role: "restaurateur" };
+            }
+        }
+    }
+
+    return { authorized: false };
+}
+
+/**
  * 2. captureOrderPayment
  * Capture les fonds d'un PaymentIntent précédemment autorisé.
+ * Requiert une authentification et les droits admin ou restaurateur concerné.
  */
 exports.captureOrderPayment = functions.https.onCall(async (data, context) => {
+    if (!context.auth) {
+        throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour effectuer cette action.");
+    }
+
     const { orderId } = data;
     if (!orderId) {
-        throw new functions.https.HttpsError("invalid-argument", "orderId is required.");
+        throw new functions.https.HttpsError("invalid-argument", "orderId est requis.");
     }
 
     try {
@@ -75,12 +119,18 @@ exports.captureOrderPayment = functions.https.onCall(async (data, context) => {
         const orderDoc = await orderRef.get();
 
         if (!orderDoc.exists) {
-            throw new functions.https.HttpsError("not-found", "Order not found.");
+            throw new functions.https.HttpsError("not-found", "Commande non trouvée.");
         }
 
-        const paymentIntentId = orderDoc.data().stripePaymentIntentId;
+        const orderData = orderDoc.data();
+        const authCheck = await verifyOrderPermission(context.auth.uid, context.auth.token, orderData, false);
+        if (!authCheck.authorized) {
+            throw new functions.https.HttpsError("permission-denied", "Vous n'avez pas l'autorisation de valider le paiement de cette commande.");
+        }
+
+        const paymentIntentId = orderData.stripePaymentIntentId;
         if (!paymentIntentId) {
-            throw new functions.https.HttpsError("failed-precondition", "No stripePaymentIntentId found on order.");
+            throw new functions.https.HttpsError("failed-precondition", "Aucun identifiant de paiement Stripe associé à cette commande.");
         }
 
         // Capturer le paiement sur Stripe
@@ -102,12 +152,17 @@ exports.captureOrderPayment = functions.https.onCall(async (data, context) => {
 
 /**
  * 3. cancelOrderPayment
- * Annule l'autorisation de paiement d'un PaymentIntent (refus de la commande).
+ * Annule l'autorisation de paiement d'un PaymentIntent (refus ou annulation de commande).
+ * Requiert une authentification et les droits associés (Admin, Restaurateur ou Client).
  */
 exports.cancelOrderPayment = functions.https.onCall(async (data, context) => {
+    if (!context.auth) {
+        throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour effectuer cette action.");
+    }
+
     const { orderId } = data;
     if (!orderId) {
-        throw new functions.https.HttpsError("invalid-argument", "orderId is required.");
+        throw new functions.https.HttpsError("invalid-argument", "orderId est requis.");
     }
 
     try {
@@ -115,12 +170,18 @@ exports.cancelOrderPayment = functions.https.onCall(async (data, context) => {
         const orderDoc = await orderRef.get();
 
         if (!orderDoc.exists) {
-            throw new functions.https.HttpsError("not-found", "Order not found.");
+            throw new functions.https.HttpsError("not-found", "Commande non trouvée.");
         }
 
-        const paymentIntentId = orderDoc.data().stripePaymentIntentId;
+        const orderData = orderDoc.data();
+        const authCheck = await verifyOrderPermission(context.auth.uid, context.auth.token, orderData, true);
+        if (!authCheck.authorized) {
+            throw new functions.https.HttpsError("permission-denied", "Vous n'avez pas l'autorisation d'annuler cette commande.");
+        }
+
+        const paymentIntentId = orderData.stripePaymentIntentId;
         if (!paymentIntentId) {
-            throw new functions.https.HttpsError("failed-precondition", "No stripePaymentIntentId found on order.");
+            throw new functions.https.HttpsError("failed-precondition", "Aucun identifiant de paiement Stripe associé à cette commande.");
         }
 
         // Annuler le paiement sur Stripe
@@ -142,13 +203,13 @@ exports.cancelOrderPayment = functions.https.onCall(async (data, context) => {
 
 /**
  * 4. onOrderUpdate
- * DǸclenche une notification Push via FCM lorsque le statut d'une commande change.
+ * Déclenche une notification Push via FCM lorsque le statut d'une commande change.
  */
 exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdate(async (change, context) => {
     const newValue = change.after.data();
     const previousValue = change.before.data();
     
-    // On ne notifie que si le statut a changǸ
+    // On ne notifie que si le statut a changé
     if (newValue.status === previousValue.status) {
         return null;
     }
@@ -170,17 +231,17 @@ exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdat
         let body = "";
         
         if (status === 1) {
-            title = "Commande validǸe ✅";
-            body = `${restaurantName} a acceptǸ votre commande. Elle est en cours de prǸparation.`;
+            title = "Commande validée ✅";
+            body = `${restaurantName} a accepté votre commande. Elle est en cours de préparation.`;
         } else if (status === 2) {
-            title = "Commande prǦte 🛍️";
-            body = `Votre commande chez ${restaurantName} est prǦte et attend d'Ǧtre rǸcupǸrǸe par un livreur.`;
+            title = "Commande prête 🛍️";
+            body = `Votre commande chez ${restaurantName} est prête et attend d'être récupérée par un livreur.`;
         } else if (status === 3) {
             title = "Livreur en route 🛵";
-            body = "Un livreur a pris en charge votre commande, il arrive bientt !";
+            body = "Un livreur a pris en charge votre commande, il arrive bientôt !";
         } else if (status === 4) {
-            title = "Commande annulǸe ❌";
-            body = `Malheureusement, ${restaurantName} a dǯ refuser ou annuler votre commande.`;
+            title = "Commande annulée ❌";
+            body = `Malheureusement, ${restaurantName} a dû refuser ou annuler votre commande.`;
         }
         
         if (title && body) {
@@ -206,16 +267,15 @@ exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdat
 /**
  * 5. sendVerificationEmail (Callable)
  * Envoie un email de vérification HTML personnalisé via OVH SMTP (noreply@openfood.fr).
+ * Requiert une authentification utilisateur pour éviter le spam.
  */
-const { sendCustomVerificationEmail } = require("./mail_service");
-
 exports.sendVerificationEmail = functions.https.onCall(async (data, context) => {
-    const email = data.email || (context.auth ? context.auth.token.email : null);
-    const displayName = data.displayName || (context.auth ? context.auth.token.name : null);
-
-    if (!email) {
-        throw new functions.https.HttpsError("invalid-argument", "Une adresse e-mail valide est requise.");
+    if (!context.auth || !context.auth.token || !context.auth.token.email) {
+        throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour demander l'envoi d'un e-mail de validation.");
     }
+
+    const email = context.auth.token.email;
+    const displayName = context.auth.token.name || data.displayName;
 
     try {
         const result = await sendCustomVerificationEmail(email, displayName);
@@ -245,4 +305,3 @@ exports.onUserCreatedSendVerification = functions.auth.user().onCreate(async (us
         return null;
     }
 });
-
