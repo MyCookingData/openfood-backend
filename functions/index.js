@@ -15,23 +15,66 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour initier un paiement.");
     }
 
-    const { restaurantId, amount, restaurantAmount } = data;
+    const { restaurantId, amount, restaurantAmount, deliveryFee } = data;
 
     if (!restaurantId || typeof amount !== "number" || amount <= 0 || amount > 10000) {
         throw new functions.https.HttpsError("invalid-argument", "restaurantId et un montant valide sont requis.");
     }
 
     try {
-        // Récupérer le stripeAccountId du restaurant
+        // Récupérer le stripeAccountId et la règle de partage des frais du restaurant
         const restaurantDoc = await admin.firestore().collection("restaurants").doc(restaurantId).get();
         if (!restaurantDoc.exists) {
             throw new functions.https.HttpsError("not-found", "Restaurant non trouvé.");
         }
 
-        const rawStripeAccountId = restaurantDoc.data().stripeAccountId;
+        const restoData = restaurantDoc.data() || {};
+        const rawStripeAccountId = restoData.stripeAccountId;
         const stripeAccountId = typeof rawStripeAccountId === "string" ? rawStripeAccountId.trim() : "";
         const isValidConnectId = /^acct_[A-Za-z0-9]+$/.test(stripeAccountId);
         const amountInCents = Math.round(amount * 100);
+        const safeTotal = amountInCents / 100;
+
+        const round2 = (v) => Math.round(v * 100) / 100;
+        const rawMode = typeof restoData.feeShareMode === "string" ? restoData.feeShareMode.trim() : "";
+        const feeShareMode = ["food_only", "commission", "full_total"].includes(rawMode) ? rawMode : "food_only";
+        const rawStripeMode = typeof restoData.stripeFeeMode === "string" ? restoData.stripeFeeMode.trim() : "";
+        const stripeFeeMode = ["platform", "split_50", "restaurant"].includes(rawStripeMode) ? rawStripeMode : "platform";
+        const commPercent = (typeof restoData.platformCommissionPercent === "number" && Number.isFinite(restoData.platformCommissionPercent))
+            ? Math.max(0, Math.min(100, restoData.platformCommissionPercent))
+            : 0;
+        const commFixed = (typeof restoData.platformCommissionFixed === "number" && Number.isFinite(restoData.platformCommissionFixed))
+            ? Math.max(0, round2(restoData.platformCommissionFixed))
+            : 0;
+        const restoDelivery = restoData.restaurantReceivesDeliveryFee === true;
+
+        const hasExplicitFoodAmount = typeof restaurantAmount === "number" && Number.isFinite(restaurantAmount);
+        const foodAmount = hasExplicitFoodAmount
+            ? Math.max(0, Math.min(safeTotal, round2(restaurantAmount)))
+            : safeTotal;
+        const safeDeliveryFee = (typeof deliveryFee === "number" && Number.isFinite(deliveryFee))
+            ? Math.max(0, round2(deliveryFee))
+            : 0;
+
+        const estimatedStripeFee = Math.min(safeTotal, round2((safeTotal * 0.015) + 0.25));
+        const restaurantStripeFee = stripeFeeMode === "split_50"
+            ? round2(estimatedStripeFee * 0.5)
+            : (stripeFeeMode === "restaurant" ? estimatedStripeFee : 0);
+
+        let commissionEur = 0;
+        let baseRestaurant = safeTotal;
+        if (feeShareMode !== "full_total") {
+            commissionEur = feeShareMode === "commission"
+                ? round2((foodAmount * (commPercent / 100)) + commFixed)
+                : 0;
+            baseRestaurant = foodAmount - commissionEur + (restoDelivery ? safeDeliveryFee : 0);
+        }
+
+        const restaurantTransferEur = Math.max(0, Math.min(safeTotal, round2(baseRestaurant - restaurantStripeFee)));
+        const restaurantCents = Math.max(0, Math.min(amountInCents, Math.round(restaurantTransferEur * 100)));
+        const platformShareCents = amountInCents - restaurantCents;
+        const commissionCents = Math.round(commissionEur * 100);
+        const restaurantStripeFeeCents = Math.round(restaurantStripeFee * 100);
 
         // Configuration de l'intent
         let intentParams = {
@@ -41,41 +84,32 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             metadata: {
                 userId: context.auth.uid,
                 restaurantId: restaurantId,
+                feeShareMode: feeShareMode,
+                stripeFeeMode: stripeFeeMode,
+                commissionCents: String(commissionCents),
+                restaurantStripeFeeCents: String(restaurantStripeFeeCents),
+                restaurantAmountCents: String(restaurantCents),
+                platformShareCents: String(platformShareCents),
             },
         };
 
+        let routedToRestaurant = false;
         // Si le restaurant a lié son compte Stripe Connect, on configure le routage
         if (isValidConnectId) {
-            if (typeof restaurantAmount === "number" && Number.isFinite(restaurantAmount)) {
-                const restaurantCents = Math.max(0, Math.min(amountInCents, Math.round(restaurantAmount * 100)));
-                if (restaurantCents > 0) {
-                    const transferData = { destination: stripeAccountId };
-                    if (restaurantCents < amountInCents) {
-                        transferData.amount = restaurantCents;
-                    }
-                    intentParams = {
-                        ...intentParams,
-                        transfer_data: transferData,
-                        metadata: {
-                            ...intentParams.metadata,
-                            restaurantStripeAccountId: stripeAccountId,
-                            restaurantAmountCents: String(restaurantCents),
-                            platformShareCents: String(amountInCents - restaurantCents),
-                        },
-                    };
+            intentParams.metadata.restaurantStripeAccountId = stripeAccountId;
+            if (!hasExplicitFoodAmount) {
+                intentParams.metadata.legacySplitFallback = "true";
+            }
+            if (restaurantCents > 0) {
+                const transferData = { destination: stripeAccountId };
+                if (restaurantCents < amountInCents) {
+                    transferData.amount = restaurantCents;
                 }
-            } else {
                 intentParams = {
                     ...intentParams,
-                    transfer_data: {
-                        destination: stripeAccountId,
-                    },
-                    metadata: {
-                        ...intentParams.metadata,
-                        restaurantStripeAccountId: stripeAccountId,
-                        legacySplitFallback: "true",
-                    },
+                    transfer_data: transferData,
                 };
+                routedToRestaurant = true;
             }
         }
 
@@ -84,6 +118,11 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         return {
             clientSecret: paymentIntent.client_secret,
             paymentIntentId: paymentIntent.id,
+            routedToRestaurant: routedToRestaurant,
+            restaurantStripeAccountId: routedToRestaurant ? stripeAccountId : null,
+            restaurantAmountCents: restaurantCents,
+            platformShareCents: platformShareCents,
+            feeShareMode: feeShareMode,
         };
 
     } catch (error) {
