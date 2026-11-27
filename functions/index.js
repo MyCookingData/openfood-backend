@@ -15,7 +15,7 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour initier un paiement.");
     }
 
-    const { restaurantId, amount } = data;
+    const { restaurantId, amount, restaurantAmount } = data;
 
     if (!restaurantId || typeof amount !== "number" || amount <= 0 || amount > 10000) {
         throw new functions.https.HttpsError("invalid-argument", "restaurantId et un montant valide sont requis.");
@@ -28,11 +28,14 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             throw new functions.https.HttpsError("not-found", "Restaurant non trouvé.");
         }
 
-        const stripeAccountId = restaurantDoc.data().stripeAccountId;
-        
+        const rawStripeAccountId = restaurantDoc.data().stripeAccountId;
+        const stripeAccountId = typeof rawStripeAccountId === "string" ? rawStripeAccountId.trim() : "";
+        const isValidConnectId = /^acct_[A-Za-z0-9]+$/.test(stripeAccountId);
+        const amountInCents = Math.round(amount * 100);
+
         // Configuration de l'intent
         let intentParams = {
-            amount: Math.round(amount * 100), // Stripe attend des centimes
+            amount: amountInCents, // Stripe attend des centimes
             currency: "eur",
             capture_method: "manual",
             metadata: {
@@ -42,14 +45,38 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         };
 
         // Si le restaurant a lié son compte Stripe Connect, on configure le routage
-        if (stripeAccountId && stripeAccountId.trim() !== "") {
-            intentParams = {
-                ...intentParams,
-                on_behalf_of: stripeAccountId,
-                transfer_data: {
-                    destination: stripeAccountId,
-                },
-            };
+        if (isValidConnectId) {
+            if (typeof restaurantAmount === "number" && Number.isFinite(restaurantAmount)) {
+                const restaurantCents = Math.max(0, Math.min(amountInCents, Math.round(restaurantAmount * 100)));
+                if (restaurantCents > 0) {
+                    const transferData = { destination: stripeAccountId };
+                    if (restaurantCents < amountInCents) {
+                        transferData.amount = restaurantCents;
+                    }
+                    intentParams = {
+                        ...intentParams,
+                        transfer_data: transferData,
+                        metadata: {
+                            ...intentParams.metadata,
+                            restaurantStripeAccountId: stripeAccountId,
+                            restaurantAmountCents: String(restaurantCents),
+                            platformShareCents: String(amountInCents - restaurantCents),
+                        },
+                    };
+                }
+            } else {
+                intentParams = {
+                    ...intentParams,
+                    transfer_data: {
+                        destination: stripeAccountId,
+                    },
+                    metadata: {
+                        ...intentParams.metadata,
+                        restaurantStripeAccountId: stripeAccountId,
+                        legacySplitFallback: "true",
+                    },
+                };
+            }
         }
 
         const paymentIntent = await stripe.paymentIntents.create(intentParams);

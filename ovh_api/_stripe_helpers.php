@@ -1,0 +1,143 @@
+<?php
+/**
+ * OpenFood - Shared Stripe & Firebase REST helpers for OVH PHP API endpoints.
+ */
+
+function sendCorsAndJsonHeaders(): void {
+    header("Access-Control-Allow-Origin: *");
+    header("Access-Control-Allow-Methods: POST, GET, OPTIONS");
+    header("Access-Control-Allow-Headers: Content-Type, Authorization, X-Firebase-Token, X-Requested-With");
+    header("Content-Type: application/json; charset=UTF-8");
+}
+
+function handlePreflight(): void {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+        http_response_code(200);
+        exit;
+    }
+}
+
+function sendJsonResponse(int $statusCode, array $payload): void {
+    http_response_code($statusCode);
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function readJsonOrPostInput(): array {
+    $rawInput = file_get_contents('php://input');
+    $input = json_decode($rawInput ?: '', true);
+    if (!is_array($input)) {
+        $input = $_POST;
+    }
+    return is_array($input) ? $input : [];
+}
+
+function extractBearerToken(): string {
+    $candidates = [];
+    if (!empty($_SERVER['HTTP_AUTHORIZATION'])) {
+        $candidates[] = $_SERVER['HTTP_AUTHORIZATION'];
+    }
+    if (!empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+        $candidates[] = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+    }
+    if (function_exists('getallheaders')) {
+        $headers = getallheaders();
+        if (is_array($headers)) {
+            foreach ($headers as $k => $v) {
+                $lower = strtolower((string) $k);
+                if ($lower === 'authorization' || $lower === 'x-firebase-token') {
+                    $candidates[] = (string) $v;
+                }
+            }
+        }
+    }
+    if (!empty($_SERVER['HTTP_X_FIREBASE_TOKEN'])) {
+        $candidates[] = $_SERVER['HTTP_X_FIREBASE_TOKEN'];
+    }
+
+    foreach ($candidates as $raw) {
+        $trimmed = trim((string) $raw);
+        if (stripos($trimmed, 'Bearer ') === 0) {
+            $tok = trim(substr($trimmed, 7));
+            if ($tok !== '') return $tok;
+        } elseif ($trimmed !== '' && substr_count($trimmed, '.') >= 2) {
+            return $trimmed;
+        }
+    }
+    return '';
+}
+
+function httpRequest(string $method, string $url, array $headers = [], ?string $body = null, int $timeout = 15): array {
+    $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+    curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+    if (!empty($headers)) {
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+    }
+    if ($body !== null) {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+    }
+
+    $raw = curl_exec($ch);
+    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlError = curl_error($ch);
+    curl_close($ch);
+
+    $decoded = is_string($raw) ? json_decode($raw, true) : null;
+    return [
+        'httpCode' => $httpCode,
+        'error' => $curlError ?: null,
+        'raw' => $raw,
+        'data' => is_array($decoded) ? $decoded : null,
+    ];
+}
+
+function stripePost(string $endpoint, string $stripeSecretKey, array $postFields = [], array $extraHeaders = []): array {
+    $headers = array_merge([
+        'Authorization: Bearer ' . $stripeSecretKey,
+        'Content-Type: application/x-www-form-urlencoded',
+    ], $extraHeaders);
+    $body = empty($postFields) ? '' : http_build_query($postFields);
+    return httpRequest('POST', $endpoint, $headers, $body, 20);
+}
+
+function firestoreGetDocument(string $projectId, string $collection, string $docId, ?string $idToken = null): array {
+    $url = 'https://firestore.googleapis.com/v1/projects/' . rawurlencode($projectId)
+        . '/databases/(default)/documents/' . rawurlencode($collection) . '/' . rawurlencode($docId);
+    $headers = [];
+    if ($idToken !== null && $idToken !== '') {
+        $headers[] = 'Authorization: Bearer ' . $idToken;
+    }
+    return httpRequest('GET', $url, $headers, null, 8);
+}
+
+function firestorePatchFields(string $projectId, string $collection, string $docId, string $idToken, array $fields, array $updateMaskPaths): array {
+    $maskQuery = implode('&', array_map(fn($p) => 'updateMask.fieldPaths=' . rawurlencode($p), $updateMaskPaths));
+    $url = 'https://firestore.googleapis.com/v1/projects/' . rawurlencode($projectId)
+        . '/databases/(default)/documents/' . rawurlencode($collection) . '/' . rawurlencode($docId)
+        . '?' . $maskQuery;
+    $headers = [
+        'Authorization: Bearer ' . $idToken,
+        'Content-Type: application/json',
+    ];
+    return httpRequest('PATCH', $url, $headers, json_encode(['fields' => $fields]), 10);
+}
+
+function fsStr(array $fields, string $key): string {
+    if (!isset($fields[$key]) || !is_array($fields[$key])) return '';
+    if (isset($fields[$key]['stringValue'])) return (string) $fields[$key]['stringValue'];
+    return '';
+}
+
+function fsNum(array $fields, string $key): ?float {
+    if (!isset($fields[$key]) || !is_array($fields[$key])) return null;
+    if (isset($fields[$key]['doubleValue'])) return floatval($fields[$key]['doubleValue']);
+    if (isset($fields[$key]['integerValue'])) return floatval($fields[$key]['integerValue']);
+    return null;
+}
+
+function fsBool(array $fields, string $key): bool {
+    if (!isset($fields[$key]) || !is_array($fields[$key])) return false;
+    return isset($fields[$key]['booleanValue']) && $fields[$key]['booleanValue'] === true;
+}
