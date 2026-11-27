@@ -102,6 +102,47 @@ function stripePost(string $endpoint, string $stripeSecretKey, array $postFields
     return httpRequest('POST', $endpoint, $headers, $body, 20);
 }
 
+function stripeGet(string $endpoint, string $stripeSecretKey): array {
+    $headers = [
+        'Authorization: Bearer ' . $stripeSecretKey,
+    ];
+    return httpRequest('GET', $endpoint, $headers, null, 20);
+}
+
+function requireAdminAuth(string $firebaseWebApiKey, string $firebaseProjectId): array {
+    $idToken = extractBearerToken();
+    if ($idToken === '') {
+        sendJsonResponse(401, ['success' => false, 'error' => 'Authentification Firebase requise.']);
+    }
+
+    $verifyUrl = 'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' . rawurlencode($firebaseWebApiKey);
+    $verifyResp = httpRequest(
+        'POST',
+        $verifyUrl,
+        ['Content-Type: application/json'],
+        json_encode(['idToken' => $idToken]),
+        10
+    );
+    if ($verifyResp['httpCode'] !== 200 || empty($verifyResp['data']['users'][0]['localId'])) {
+        sendJsonResponse(401, ['success' => false, 'error' => 'Session Firebase invalide ou expirée.']);
+    }
+    $callerUid = (string) $verifyResp['data']['users'][0]['localId'];
+
+    $callerDoc = firestoreGetDocument($firebaseProjectId, 'users', $callerUid, $idToken);
+    if ($callerDoc['httpCode'] !== 200 || !is_array($callerDoc['data']['fields'] ?? null)) {
+        sendJsonResponse(403, ['success' => false, 'error' => 'Profil administrateur introuvable.']);
+    }
+    $callerRole = strtolower(trim(fsStr($callerDoc['data']['fields'], 'role')));
+    if ($callerRole !== 'admin') {
+        sendJsonResponse(403, ['success' => false, 'error' => 'Action réservée aux administrateurs.']);
+    }
+
+    return [
+        'uid' => $callerUid,
+        'idToken' => $idToken,
+    ];
+}
+
 function firestoreGetDocument(string $projectId, string $collection, string $docId, ?string $idToken = null): array {
     $url = 'https://firestore.googleapis.com/v1/projects/' . rawurlencode($projectId)
         . '/databases/(default)/documents/' . rawurlencode($collection) . '/' . rawurlencode($docId);

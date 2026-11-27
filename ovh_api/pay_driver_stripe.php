@@ -22,33 +22,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 }
 
 // 1. Verify Firebase Admin Auth Token
-$idToken = extractBearerToken();
-if ($idToken === '') {
-    sendJsonResponse(401, ['success' => false, 'error' => 'Authentification Firebase requise.']);
-}
-
-$verifyUrl = 'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' . rawurlencode($firebaseWebApiKey);
-$verifyResp = httpRequest(
-    'POST',
-    $verifyUrl,
-    ['Content-Type: application/json'],
-    json_encode(['idToken' => $idToken]),
-    10
-);
-if ($verifyResp['httpCode'] !== 200 || empty($verifyResp['data']['users'][0]['localId'])) {
-    sendJsonResponse(401, ['success' => false, 'error' => 'Session Firebase invalide ou expirée.']);
-}
-$callerUid = (string) $verifyResp['data']['users'][0]['localId'];
-
-// Verify caller has admin role in Firestore
-$callerDoc = firestoreGetDocument($firebaseProjectId, 'users', $callerUid, $idToken);
-if ($callerDoc['httpCode'] !== 200 || !is_array($callerDoc['data']['fields'] ?? null)) {
-    sendJsonResponse(403, ['success' => false, 'error' => 'Profil administrateur introuvable.']);
-}
-$callerRole = strtolower(trim(fsStr($callerDoc['data']['fields'], 'role')));
-if ($callerRole !== 'admin') {
-    sendJsonResponse(403, ['success' => false, 'error' => 'Action réservée aux administrateurs.']);
-}
+$auth = requireAdminAuth($firebaseWebApiKey, $firebaseProjectId);
+$callerUid = $auth['uid'];
+$idToken = $auth['idToken'];
 
 // 2. Validate request body
 $input = readJsonOrPostInput();
