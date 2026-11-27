@@ -1,6 +1,6 @@
 <?php
 /**
- * OpenFood - API Création PaymentIntent Stripe (v2.1 - Per-restaurant fee-sharing rule)
+ * OpenFood - API Création PaymentIntent Stripe (v2.2 - 78% restaurant / 22% OpenFood + per-restaurant rules)
  */
 
 require_once __DIR__ . '/_stripe_config.php';
@@ -13,8 +13,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Payment API',
-        'version' => '2.1',
+        'version' => '2.2',
         'stripeConnect' => true,
+        'defaultSplit' => '78% restaurant / 22% OpenFood + 100% service fees',
     ]);
 }
 
@@ -42,8 +43,8 @@ $safeTotal = $amountInCents / 100.0;
 
 // Authoritative server-side lookup of the restaurant's Stripe Connect account ID & fee-sharing rule in Firestore
 $stripeAccountId = '';
-$feeShareMode = 'food_only';
-$platformCommissionPercent = 0.0;
+$feeShareMode = 'commission';
+$platformCommissionPercent = 22.0;
 $platformCommissionFixed = 0.0;
 $stripeFeeMode = 'platform';
 $restaurantReceivesDeliveryFee = false;
@@ -165,6 +166,7 @@ if ($httpCode >= 200 && $httpCode < 300 && isset($responseData['client_secret'])
         'restaurantAmountCents' => $restaurantCents,
         'platformShareCents' => $platformShareCents,
         'feeShareMode' => $feeShareMode,
+        'platformCommissionPercent' => $platformCommissionPercent,
     ]);
 }
 

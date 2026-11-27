@@ -37,12 +37,12 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
 
         const round2 = (v) => Math.round(v * 100) / 100;
         const rawMode = typeof restoData.feeShareMode === "string" ? restoData.feeShareMode.trim() : "";
-        const feeShareMode = ["food_only", "commission", "full_total"].includes(rawMode) ? rawMode : "food_only";
+        const feeShareMode = ["food_only", "commission", "full_total"].includes(rawMode) ? rawMode : "commission";
         const rawStripeMode = typeof restoData.stripeFeeMode === "string" ? restoData.stripeFeeMode.trim() : "";
         const stripeFeeMode = ["platform", "split_50", "restaurant"].includes(rawStripeMode) ? rawStripeMode : "platform";
         const commPercent = (typeof restoData.platformCommissionPercent === "number" && Number.isFinite(restoData.platformCommissionPercent))
             ? Math.max(0, Math.min(100, restoData.platformCommissionPercent))
-            : 0;
+            : 22;
         const commFixed = (typeof restoData.platformCommissionFixed === "number" && Number.isFinite(restoData.platformCommissionFixed))
             ? Math.max(0, round2(restoData.platformCommissionFixed))
             : 0;
