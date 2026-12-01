@@ -187,6 +187,95 @@ function base64UrlEncode(string $data): string {
     return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
 }
 
+function base64UrlDecode(string $data): ?string {
+    if ($data === '') {
+        return null;
+    }
+    $b64 = strtr($data, '-_', '+/');
+    $pad = strlen($b64) % 4;
+    if ($pad !== 0) {
+        $b64 .= str_repeat('=', 4 - $pad);
+    }
+    $decoded = base64_decode($b64, true);
+    return $decoded === false ? null : $decoded;
+}
+
+if (!defined('OPENFOOD_CONNECT_LINK_TTL_DAYS')) {
+    define('OPENFOOD_CONNECT_LINK_TTL_DAYS', 14);
+}
+
+function stripeConnectSigningKey(string $stripeSecretKey): string {
+    return hash('sha256', 'openfood_stripe_connect_onboarding_v1|' . $stripeSecretKey, true);
+}
+
+/**
+ * Create a signed 14-day durable OpenFood onboarding URL that mints a fresh Stripe Account Link on click.
+ */
+function signStripeConnectToken(
+    string $accountId,
+    string $stripeSecretKey,
+    int $ttlDays = OPENFOOD_CONNECT_LINK_TTL_DAYS
+): array {
+    $expiresAt = time() + ($ttlDays * 86400);
+    $b64Payload = base64UrlEncode((string) json_encode([
+        'acct' => $accountId,
+        'exp' => $expiresAt,
+    ], JSON_UNESCAPED_SLASHES));
+    $sig = base64UrlEncode(hash_hmac('sha256', $b64Payload, stripeConnectSigningKey($stripeSecretKey), true));
+    $token = $b64Payload . '.' . $sig;
+
+    return [
+        'token' => $token,
+        'onboardingUrl' => 'https://openfood.fr/api/stripe_connect_start.php?t=' . rawurlencode($token),
+        'expiresAt' => $expiresAt,
+        'validDays' => $ttlDays,
+    ];
+}
+
+/**
+ * Verify a signed Stripe Connect durable onboarding token in constant time.
+ */
+function verifyStripeConnectToken(string $token, string $stripeSecretKey): array {
+    $trimmed = trim($token);
+    if ($trimmed === '') {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+    $parts = explode('.', $trimmed);
+    if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+    [$b64Payload, $b64Sig] = $parts;
+
+    $expectedSig = base64UrlEncode(hash_hmac('sha256', $b64Payload, stripeConnectSigningKey($stripeSecretKey), true));
+    if (!hash_equals($expectedSig, $b64Sig)) {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+
+    $rawJson = base64UrlDecode($b64Payload);
+    if ($rawJson === null) {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+    $payload = json_decode($rawJson, true);
+    if (!is_array($payload)) {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+
+    $acct = trim((string) ($payload['acct'] ?? ''));
+    $exp = $payload['exp'] ?? null;
+    if (!preg_match('/^acct_[A-Za-z0-9]+$/', $acct) || !is_int($exp)) {
+        return ['ok' => false, 'reason' => 'invalid'];
+    }
+    if (time() > $exp) {
+        return ['ok' => false, 'reason' => 'expired'];
+    }
+
+    return [
+        'ok' => true,
+        'accountId' => $acct,
+        'expiresAt' => $exp,
+    ];
+}
+
 /**
  * Exchange a Firebase Admin Service Account JWT (RS256) for a short-lived Google OAuth2 access token.
  */

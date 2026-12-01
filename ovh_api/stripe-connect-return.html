@@ -70,11 +70,21 @@
       var badge = document.getElementById('badge');
       var title = document.getElementById('title');
       var msg = document.getElementById('message');
-      if (status === 'refresh') {
+      if (status === 'expired' || status === 'refresh') {
         badge.className = 'badge warn';
         badge.textContent = 'Lien expiré • OpenFood';
         title.textContent = "Lien d'inscription expiré";
-        msg.textContent = "Ce lien de configuration Stripe Connect a expiré ou a été interrompu. Veuillez demander un nouveau lien à l'administrateur OpenFood.";
+        msg.textContent = "Ce lien de configuration OpenFood (valable 14 jours) a expiré. Veuillez demander un nouveau lien à l'administrateur OpenFood.";
+      } else if (status === 'invalid') {
+        badge.className = 'badge warn';
+        badge.textContent = 'Lien invalide • OpenFood';
+        title.textContent = "Lien d'inscription invalide";
+        msg.textContent = "Ce lien de configuration Stripe Connect est incomplet ou altéré. Veuillez demander un nouveau lien à l'administrateur OpenFood.";
+      } else if (status === 'error') {
+        badge.className = 'badge warn';
+        badge.textContent = 'Erreur temporaire • OpenFood';
+        title.textContent = "Impossible d'ouvrir la page Stripe";
+        msg.textContent = "Une erreur temporaire est survenue lors de l'ouverture de Stripe Connect. Réessayez dans un instant ou contactez contact@openfood.fr.";
       }
     })();
   </script>

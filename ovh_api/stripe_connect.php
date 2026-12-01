@@ -13,7 +13,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Connect Onboarding API',
-        'version' => '1.0',
+        'version' => '1.1',
+        'linkValidDays' => OPENFOOD_CONNECT_LINK_TTL_DAYS,
     ]);
 }
 
@@ -134,34 +135,38 @@ function ensureConnectExpressAccount(
     ];
 }
 
-function createOnboardingLink(string $accountId, string $stripeSecretKey): array {
+function createOnboardingLink(string $accountId, string $stripeSecretKey, bool $verifyAccountOnStripe = true): array {
     if (!preg_match('/^acct_[A-Za-z0-9]+$/', $accountId)) {
         sendJsonResponse(400, ['success' => false, 'error' => 'ID de compte Stripe invalide (acct_... attendu).']);
     }
 
-    $linkResp = stripePost('https://api.stripe.com/v1/account_links', $stripeSecretKey, [
-        'account' => $accountId,
-        'type' => 'account_onboarding',
-        'refresh_url' => 'https://openfood.fr/stripe-connect-return.html?status=refresh',
-        'return_url' => 'https://openfood.fr/stripe-connect-return.html?status=complete',
-    ]);
-    if ($linkResp['error'] !== null) {
-        sendJsonResponse(500, ['success' => false, 'error' => 'Erreur réseau Stripe : ' . $linkResp['error']]);
-    }
-    if ($linkResp['httpCode'] < 200 || $linkResp['httpCode'] >= 300 || empty($linkResp['data']['url'])) {
-        sendJsonResponse(400, [
-            'success' => false,
-            'error' => translateStripeConnectError($linkResp, "Impossible de générer le lien d'inscription Stripe Connect."),
-        ]);
+    if ($verifyAccountOnStripe) {
+        $checkResp = stripeGet('https://api.stripe.com/v1/accounts/' . rawurlencode($accountId), $stripeSecretKey);
+        if ($checkResp['error'] !== null) {
+            sendJsonResponse(500, ['success' => false, 'error' => 'Erreur réseau Stripe : ' . $checkResp['error']]);
+        }
+        if ($checkResp['httpCode'] < 200 || $checkResp['httpCode'] >= 300 || empty($checkResp['data']['id'])) {
+            sendJsonResponse(400, [
+                'success' => false,
+                'error' => translateStripeConnectError($checkResp, "Ce compte Stripe n'est pas rattaché au compte plateforme Stripe Connect d'OpenFood."),
+            ]);
+        }
     }
 
+    $signed = signStripeConnectToken($accountId, $stripeSecretKey);
     return [
-        'onboardingUrl' => (string) $linkResp['data']['url'],
-        'expiresAt' => isset($linkResp['data']['expires_at']) ? (int) $linkResp['data']['expires_at'] : null,
+        'onboardingUrl' => $signed['onboardingUrl'],
+        'expiresAt' => $signed['expiresAt'],
+        'validDays' => $signed['validDays'],
     ];
 }
 
-function buildOnboardingEmailHtml(string $partnerName, string $entityType, string $onboardingUrl): string {
+function buildOnboardingEmailHtml(
+    string $partnerName,
+    string $entityType,
+    string $onboardingUrl,
+    int $validDays = OPENFOOD_CONNECT_LINK_TTL_DAYS
+): string {
     $safeName = htmlspecialchars(trim($partnerName) !== '' ? $partnerName : 'Partenaire', ENT_QUOTES | ENT_UTF-8, 'UTF-8');
     $safeUrl = htmlspecialchars($onboardingUrl, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
     $roleLabel = ($entityType === 'restaurant') ? 'votre restaurant' : 'votre compte livreur';
@@ -199,7 +204,7 @@ function buildOnboardingEmailHtml(string $partnerName, string $entityType, strin
                 </a>
               </div>
               <p style="font-size:13px; line-height:20px; color:#718096; margin:0 0 12px 0;">
-                Ce lien sécurisé Stripe expire rapidement. S'il a expiré lorsque vous l'ouvrez, demandez simplement un nouveau lien à l'équipe OpenFood.
+                Ce lien sécurisé OpenFood est valable pendant <strong>{$validDays} jours</strong>. Un accès Stripe neuf est généré automatiquement à chaque clic pour vous permettre de finaliser votre vérification d'identité et votre IBAN à votre rythme.
               </p>
               <p style="font-size:12px; line-height:18px; color:#718096; word-break:break-all; background:#F8FAFC; padding:10px 12px; border-radius:8px;">
                 Lien direct : <a href="{$safeUrl}" style="color:#2E7D32;">{$safeUrl}</a>
@@ -229,7 +234,7 @@ if ($action === 'create_and_link') {
     $name = trim((string) ($input['name'] ?? ''));
 
     $acctInfo = ensureConnectExpressAccount($entityType, $entityId, $email, $name, $callerUid, $idToken, $stripeSecretKey, $firebaseProjectId);
-    $linkInfo = createOnboardingLink($acctInfo['accountId'], $stripeSecretKey);
+    $linkInfo = createOnboardingLink($acctInfo['accountId'], $stripeSecretKey, false);
 
     sendJsonResponse(200, [
         'success' => true,
@@ -237,16 +242,18 @@ if ($action === 'create_and_link') {
         'created' => $acctInfo['created'],
         'onboardingUrl' => $linkInfo['onboardingUrl'],
         'expiresAt' => $linkInfo['expiresAt'],
+        'validDays' => $linkInfo['validDays'],
     ]);
 } elseif ($action === 'create_onboarding_link') {
     $accountId = trim((string) ($input['accountId'] ?? ''));
-    $linkInfo = createOnboardingLink($accountId, $stripeSecretKey);
+    $linkInfo = createOnboardingLink($accountId, $stripeSecretKey, true);
 
     sendJsonResponse(200, [
         'success' => true,
         'accountId' => $accountId,
         'onboardingUrl' => $linkInfo['onboardingUrl'],
         'expiresAt' => $linkInfo['expiresAt'],
+        'validDays' => $linkInfo['validDays'],
     ]);
 } elseif ($action === 'get_status') {
     $accountId = trim((string) ($input['accountId'] ?? ''));
@@ -297,12 +304,12 @@ if ($action === 'create_and_link') {
     $partnerName = str_replace(["\r", "\n"], '', trim((string) ($input['partnerName'] ?? '')));
 
     $acctInfo = ensureConnectExpressAccount($entityType, $entityId, $cleanEmail, $partnerName, $callerUid, $idToken, $stripeSecretKey, $firebaseProjectId);
-    $linkInfo = createOnboardingLink($acctInfo['accountId'], $stripeSecretKey);
+    $linkInfo = createOnboardingLink($acctInfo['accountId'], $stripeSecretKey, false);
 
     $effectiveName = $partnerName !== '' ? $partnerName : (string) ($acctInfo['partnerName'] ?? 'Partenaire');
     $subject = 'OpenFood — Activez vos paiements Stripe Connect';
     $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    $htmlBody = buildOnboardingEmailHtml($effectiveName, $entityType, $linkInfo['onboardingUrl']);
+    $htmlBody = buildOnboardingEmailHtml($effectiveName, $entityType, $linkInfo['onboardingUrl'], $linkInfo['validDays']);
 
     $headers = implode("\r\n", [
         'MIME-Version: 1.0',
@@ -318,6 +325,8 @@ if ($action === 'create_and_link') {
             'emailSent' => false,
             'accountId' => $acctInfo['accountId'],
             'onboardingUrl' => $linkInfo['onboardingUrl'],
+            'expiresAt' => $linkInfo['expiresAt'],
+            'validDays' => $linkInfo['validDays'],
             'error' => "L'envoi automatique de l'e-mail via OVH a échoué, mais vous pouvez copier le lien ci-dessous.",
         ]);
     }
@@ -330,6 +339,7 @@ if ($action === 'create_and_link') {
         'created' => $acctInfo['created'],
         'onboardingUrl' => $linkInfo['onboardingUrl'],
         'expiresAt' => $linkInfo['expiresAt'],
+        'validDays' => $linkInfo['validDays'],
     ]);
 } else {
     sendJsonResponse(400, ['success' => false, 'error' => 'Action non supportée.']);
