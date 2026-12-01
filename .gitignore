@@ -76,3 +76,10 @@ yarn-error.log
 **/ios/ServiceDefinitions.json
 **/ios/Runner/GeneratedPluginRegistrant.h
 **/ios/Runner/GeneratedPluginRegistrant.m
+
+# Secrets & Service Account Credentials (never commit)
+ovh_api/_stripe_config.php
+ovh_api/_firebase_config.php
+*serviceAccount*.json
+**/*serviceAccount*.json
+

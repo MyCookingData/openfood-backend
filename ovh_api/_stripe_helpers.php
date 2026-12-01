@@ -182,3 +182,70 @@ function fsBool(array $fields, string $key): bool {
     if (!isset($fields[$key]) || !is_array($fields[$key])) return false;
     return isset($fields[$key]['booleanValue']) && $fields[$key]['booleanValue'] === true;
 }
+
+function base64UrlEncode(string $data): string {
+    return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+}
+
+/**
+ * Exchange a Firebase Admin Service Account JWT (RS256) for a short-lived Google OAuth2 access token.
+ */
+function getFirebaseAdminAccessToken(array $serviceAccount): array {
+    $clientEmail = trim((string) ($serviceAccount['client_email'] ?? ''));
+    $privateKey = (string) ($serviceAccount['private_key'] ?? '');
+    if ($clientEmail === '' || $privateKey === '') {
+        return ['ok' => false, 'error' => 'Configuration Service Account incomplète.'];
+    }
+    if (!function_exists('openssl_sign')) {
+        return ['ok' => false, 'error' => 'Extension PHP OpenSSL indisponible sur le serveur.'];
+    }
+
+    $now = time();
+    $header = base64UrlEncode(json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
+    $claims = base64UrlEncode(json_encode([
+        'iss' => $clientEmail,
+        'scope' => 'https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/cloud-platform',
+        'aud' => 'https://oauth2.googleapis.com/token',
+        'iat' => $now,
+        'exp' => $now + 3600,
+    ]));
+
+    $signingInput = $header . '.' . $claims;
+    $signature = '';
+    $signed = @openssl_sign($signingInput, $signature, $privateKey, OPENSSL_ALGO_SHA256);
+    if (!$signed || $signature === '') {
+        return ['ok' => false, 'error' => 'Impossible de signer le jeton Service Account (clé invalide).'];
+    }
+
+    $jwt = $signingInput . '.' . base64UrlEncode($signature);
+    $body = http_build_query([
+        'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        'assertion' => $jwt,
+    ]);
+
+    $resp = httpRequest(
+        'POST',
+        'https://oauth2.googleapis.com/token',
+        ['Content-Type: application/x-www-form-urlencoded'],
+        $body,
+        15
+    );
+    if ($resp['error'] !== null || $resp['httpCode'] !== 200 || empty($resp['data']['access_token'])) {
+        $oauthErr = $resp['data']['error_description'] ?? $resp['data']['error'] ?? ($resp['error'] ?? ('HTTP ' . $resp['httpCode']));
+        return ['ok' => false, 'error' => 'Échec OAuth2 Service Account : ' . $oauthErr];
+    }
+
+    return [
+        'ok' => true,
+        'accessToken' => (string) $resp['data']['access_token'],
+    ];
+}
+
+function firestoreDeleteDocument(string $projectId, string $collection, string $docId, string $accessToken): array {
+    $url = 'https://firestore.googleapis.com/v1/projects/' . rawurlencode($projectId)
+        . '/databases/(default)/documents/' . rawurlencode($collection) . '/' . rawurlencode($docId);
+    $headers = [
+        'Authorization: Bearer ' . $accessToken,
+    ];
+    return httpRequest('DELETE', $url, $headers, null, 10);
+}

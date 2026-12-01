@@ -371,3 +371,87 @@ exports.onUserCreatedSendVerification = functions.auth.user().onCreate(async (us
         return null;
     }
 });
+
+/**
+ * 7. deleteUserAccount (Callable Admin)
+ * Supprime un compte utilisateur dans Firebase Authentication ET dans Firestore `users/{uid}`.
+ */
+exports.deleteUserAccount = functions.https.onCall(async (data, context) => {
+    if (!context.auth) {
+        throw new functions.https.HttpsError("unauthenticated", "Authentification requise.");
+    }
+
+    const callerUid = context.auth.uid;
+    const callerDoc = await admin.firestore().collection("users").doc(callerUid).get();
+    const callerRole = String((callerDoc.exists && callerDoc.data()?.role) || "").toLowerCase();
+    if (callerRole !== "admin" && context.auth.token?.role !== "admin") {
+        throw new functions.https.HttpsError("permission-denied", "Action réservée aux administrateurs.");
+    }
+
+    const targetUid = typeof data?.uid === "string" ? data.uid.trim() : "";
+    let email = typeof data?.email === "string" ? data.email.trim() : "";
+    if (!targetUid) {
+        throw new functions.https.HttpsError("invalid-argument", "uid est requis.");
+    }
+    if (targetUid === callerUid) {
+        throw new functions.https.HttpsError("failed-precondition", "Impossible de supprimer votre propre compte administrateur actif.");
+    }
+
+    if (!email) {
+        const targetDoc = await admin.firestore().collection("users").doc(targetUid).get();
+        if (targetDoc.exists && typeof targetDoc.data()?.email === "string") {
+            email = targetDoc.data().email.trim();
+        }
+    }
+
+    let authDeleted = false;
+    let authStatus = "deleted";
+    let resolvedAuthUid = null;
+
+    try {
+        await admin.auth().deleteUser(targetUid);
+        authDeleted = true;
+        authStatus = "deleted";
+    } catch (err) {
+        if (err?.code === "auth/user-not-found") {
+            if (email) {
+                try {
+                    const userRecord = await admin.auth().getUserByEmail(email);
+                    if (userRecord.uid === callerUid) {
+                        throw new functions.https.HttpsError("failed-precondition", "Impossible de supprimer votre propre compte administrateur actif.");
+                    }
+                    await admin.auth().deleteUser(userRecord.uid);
+                    authDeleted = true;
+                    authStatus = "deleted_by_email";
+                    resolvedAuthUid = userRecord.uid;
+                } catch (lookupErr) {
+                    if (lookupErr instanceof functions.https.HttpsError) throw lookupErr;
+                    if (lookupErr?.code === "auth/user-not-found") {
+                        authDeleted = false;
+                        authStatus = "already_missing";
+                    } else {
+                        throw new functions.https.HttpsError("internal", lookupErr.message || "Erreur suppression Firebase Auth.");
+                    }
+                }
+            } else {
+                authDeleted = false;
+                authStatus = "already_missing";
+            }
+        } else {
+            throw new functions.https.HttpsError("internal", err.message || "Erreur suppression Firebase Auth.");
+        }
+    }
+
+    await admin.firestore().collection("users").doc(targetUid).delete();
+    if (resolvedAuthUid && resolvedAuthUid !== targetUid) {
+        await admin.firestore().collection("users").doc(resolvedAuthUid).delete();
+    }
+
+    return {
+        success: true,
+        uid: targetUid,
+        authDeleted,
+        authStatus,
+        firestoreDeleted: true,
+    };
+});

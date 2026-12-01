@@ -1,4 +1,4 @@
-<FilesMatch "^_stripe_(config|helpers)\.php$">
+<FilesMatch "^_.*\.(php|json)$">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>
