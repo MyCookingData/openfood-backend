@@ -109,7 +109,7 @@ function stripeGet(string $endpoint, string $stripeSecretKey): array {
     return httpRequest('GET', $endpoint, $headers, null, 20);
 }
 
-function requireAdminAuth(string $firebaseWebApiKey, string $firebaseProjectId): array {
+function requireAuthenticatedUser(string $firebaseWebApiKey): array {
     $idToken = extractBearerToken();
     if ($idToken === '') {
         sendJsonResponse(401, ['success' => false, 'error' => 'Authentification Firebase requise.']);
@@ -126,7 +126,19 @@ function requireAdminAuth(string $firebaseWebApiKey, string $firebaseProjectId):
     if ($verifyResp['httpCode'] !== 200 || empty($verifyResp['data']['users'][0]['localId'])) {
         sendJsonResponse(401, ['success' => false, 'error' => 'Session Firebase invalide ou expirée.']);
     }
-    $callerUid = (string) $verifyResp['data']['users'][0]['localId'];
+
+    $user = $verifyResp['data']['users'][0];
+    return [
+        'uid' => (string) $user['localId'],
+        'email' => trim((string) ($user['email'] ?? '')),
+        'idToken' => $idToken,
+    ];
+}
+
+function requireAdminAuth(string $firebaseWebApiKey, string $firebaseProjectId): array {
+    $auth = requireAuthenticatedUser($firebaseWebApiKey);
+    $callerUid = $auth['uid'];
+    $idToken = $auth['idToken'];
 
     $callerDoc = firestoreGetDocument($firebaseProjectId, 'users', $callerUid, $idToken);
     if ($callerDoc['httpCode'] !== 200 || !is_array($callerDoc['data']['fields'] ?? null)) {
@@ -181,6 +193,41 @@ function fsNum(array $fields, string $key): ?float {
 function fsBool(array $fields, string $key): bool {
     if (!isset($fields[$key]) || !is_array($fields[$key])) return false;
     return isset($fields[$key]['booleanValue']) && $fields[$key]['booleanValue'] === true;
+}
+
+function fsTimestamp(array $fields, string $key): string {
+    if (!isset($fields[$key]) || !is_array($fields[$key])) return '';
+    if (!empty($fields[$key]['timestampValue'])) return (string) $fields[$key]['timestampValue'];
+    if (!empty($fields[$key]['stringValue'])) return (string) $fields[$key]['stringValue'];
+    return '';
+}
+
+function fsDecodeValue(array $val) {
+    if (array_key_exists('nullValue', $val)) return null;
+    if (array_key_exists('stringValue', $val)) return (string) $val['stringValue'];
+    if (array_key_exists('booleanValue', $val)) return (bool) $val['booleanValue'];
+    if (array_key_exists('integerValue', $val)) return intval($val['integerValue']);
+    if (array_key_exists('doubleValue', $val)) return floatval($val['doubleValue']);
+    if (array_key_exists('timestampValue', $val)) return (string) $val['timestampValue'];
+    if (isset($val['arrayValue']) && is_array($val['arrayValue'])) {
+        $out = [];
+        foreach ($val['arrayValue']['values'] ?? [] as $item) {
+            if (is_array($item)) {
+                $out[] = fsDecodeValue($item);
+            }
+        }
+        return $out;
+    }
+    if (isset($val['mapValue']) && is_array($val['mapValue'])) {
+        $out = [];
+        foreach ($val['mapValue']['fields'] ?? [] as $k => $v) {
+            if (is_array($v)) {
+                $out[$k] = fsDecodeValue($v);
+            }
+        }
+        return $out;
+    }
+    return null;
 }
 
 function base64UrlEncode(string $data): string {
