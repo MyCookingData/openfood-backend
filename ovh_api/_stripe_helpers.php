@@ -385,3 +385,184 @@ function firestoreDeleteDocument(string $projectId, string $collection, string $
     ];
     return httpRequest('DELETE', $url, $headers, null, 10);
 }
+
+function firestoreRunQuery(string $projectId, array $structuredQuery, string $accessToken): array {
+    $url = 'https://firestore.googleapis.com/v1/projects/' . rawurlencode($projectId)
+        . '/databases/(default)/documents:runQuery';
+    $headers = [
+        'Authorization: Bearer ' . $accessToken,
+        'Content-Type: application/json',
+    ];
+    return httpRequest(
+        'POST',
+        $url,
+        $headers,
+        json_encode(['structuredQuery' => $structuredQuery], JSON_UNESCAPED_SLASHES),
+        20
+    );
+}
+
+/**
+ * Computes authoritative per-order payouts for Separate Charges and Transfers.
+ * Restaurant gets products * (1 - commission) [- optional Stripe share].
+ * Driver gets 100% of deliveryFee (0 if Click & Collect or restaurantReceivesDeliveryFee).
+ */
+function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields = []): array {
+    $totalEur = max(0.0, round((float) (fsNum($orderFields, 'totalAmount') ?? 0.0), 2));
+    $totalCents = (int) round($totalEur * 100);
+
+    $rawItems = isset($orderFields['items']) && is_array($orderFields['items'])
+        ? fsDecodeValue($orderFields['items'])
+        : [];
+    $itemsSubtotalTTC = 0.0;
+    if (is_array($rawItems)) {
+        foreach ($rawItems as $item) {
+            if (!is_array($item)) continue;
+            $qty = max(1, (int) ($item['quantity'] ?? 1));
+            $vatRate = (isset($item['vatRate']) && is_numeric($item['vatRate'])) ? max(0.0, (float) $item['vatRate']) : 2.1;
+            if (isset($item['price']) && is_numeric($item['price'])) {
+                $unitTTC = max(0.0, (float) $item['price']);
+            } elseif (isset($item['priceHT']) && is_numeric($item['priceHT'])) {
+                $unitTTC = max(0.0, (float) $item['priceHT']) * (1.0 + $vatRate / 100.0);
+            } else {
+                $unitTTC = 0.0;
+            }
+            $itemsSubtotalTTC += ($unitTTC * $qty);
+        }
+    }
+    $itemsSubtotalTTC = round($itemsSubtotalTTC, 2);
+
+    if ($itemsSubtotalTTC <= 0.0) {
+        $subtotalField = fsNum($orderFields, 'subtotalAmount');
+        if ($subtotalField !== null && $subtotalField > 0.0) {
+            $itemsSubtotalTTC = round($subtotalField, 2);
+        }
+    }
+
+    $deliveryFeeField = fsNum($orderFields, 'deliveryFee');
+    $managementFee = max(0.0, round((float) (fsNum($orderFields, 'managementFee') ?? 0.0), 2));
+    $smallOrderFee = max(0.0, round((float) (fsNum($orderFields, 'smallOrderFee') ?? 0.0), 2));
+    $discountAmount = max(0.0, round((float) (fsNum($orderFields, 'discountAmount') ?? 0.0), 2));
+
+    if ($itemsSubtotalTTC <= 0.0 && $totalEur > 0.0) {
+        $itemsSubtotalTTC = max(0.0, round($totalEur - max(0.0, $deliveryFeeField ?? 0.0) - $managementFee - $smallOrderFee, 2));
+    }
+
+    $foodAmount = max(0.0, min($totalEur, round($itemsSubtotalTTC - $discountAmount, 2)));
+
+    $feeShareMode = 'commission';
+    $rawMode = trim(fsStr($restoFields, 'feeShareMode'));
+    if (in_array($rawMode, ['food_only', 'commission', 'full_total'], true)) {
+        $feeShareMode = $rawMode;
+    }
+
+    $platformCommissionPercent = 22.0;
+    $rawPercent = fsNum($restoFields, 'platformCommissionPercent');
+    if ($rawPercent !== null && is_finite($rawPercent)) {
+        $platformCommissionPercent = max(0.0, min(100.0, $rawPercent));
+    }
+
+    $platformCommissionFixed = 0.0;
+    $rawFixed = fsNum($restoFields, 'platformCommissionFixed');
+    if ($rawFixed !== null && is_finite($rawFixed)) {
+        $platformCommissionFixed = max(0.0, round($rawFixed, 2));
+    }
+
+    $stripeFeeMode = 'platform';
+    $rawStripeFeeMode = trim(fsStr($restoFields, 'stripeFeeMode'));
+    if (in_array($rawStripeFeeMode, ['platform', 'split_50', 'restaurant'], true)) {
+        $stripeFeeMode = $rawStripeFeeMode;
+    }
+
+    $restaurantReceivesDeliveryFee = fsBool($restoFields, 'restaurantReceivesDeliveryFee');
+
+    $deliveryAddress = trim(fsStr($orderFields, 'deliveryAddress'));
+    $isClickAndCollect = ($deliveryAddress === '' || mb_strtolower($deliveryAddress) === 'à emporter');
+    $driverId = trim(fsStr($orderFields, 'driverId') ?: fsStr($orderFields, 'livreurId'));
+
+    $effectiveDeliveryFee = ($deliveryFeeField !== null) ? max(0.0, round($deliveryFeeField, 2)) : 0.0;
+
+    $estimatedStripeFee = $totalEur > 0 ? min($totalEur, round(($totalEur * 0.015) + 0.25, 2)) : 0.0;
+    if ($stripeFeeMode === 'split_50') {
+        $restaurantStripeFee = round($estimatedStripeFee * 0.5, 2);
+    } elseif ($stripeFeeMode === 'restaurant') {
+        $restaurantStripeFee = $estimatedStripeFee;
+    } else {
+        $restaurantStripeFee = 0.0;
+    }
+
+    if ($feeShareMode === 'full_total') {
+        $commissionEur = 0.0;
+        $baseRestaurant = $totalEur;
+    } else {
+        $commissionEur = ($feeShareMode === 'commission')
+            ? round(($foodAmount * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
+            : 0.0;
+        $baseRestaurant = $foodAmount - $commissionEur + ($restaurantReceivesDeliveryFee ? $effectiveDeliveryFee : 0.0);
+    }
+
+    $restaurantEur = max(0.0, min($totalEur, round($baseRestaurant - $restaurantStripeFee, 2)));
+    $restaurantCents = max(0, min($totalCents, (int) round($restaurantEur * 100)));
+
+    if ($isClickAndCollect || $restaurantReceivesDeliveryFee || $driverId === '') {
+        $driverEur = 0.0;
+    } elseif ($deliveryFeeField !== null) {
+        $driverEur = round(max(0.0, $deliveryFeeField), 2);
+    } else {
+        $driverEur = 2.50;
+    }
+    $driverCents = max(0, (int) round($driverEur * 100));
+
+    $platformGrossCents = max(0, $totalCents - $restaurantCents - $driverCents);
+    $platformGrossEur = round($platformGrossCents / 100.0, 2);
+
+    return [
+        'totalEur' => $totalEur,
+        'totalCents' => $totalCents,
+        'foodAmountEur' => $foodAmount,
+        'foodAmountCents' => (int) round($foodAmount * 100),
+        'restaurantEur' => round($restaurantCents / 100.0, 2),
+        'restaurantCents' => $restaurantCents,
+        'driverEur' => round($driverCents / 100.0, 2),
+        'driverCents' => $driverCents,
+        'platformGrossEur' => $platformGrossEur,
+        'platformGrossCents' => $platformGrossCents,
+        'commissionCents' => (int) round($commissionEur * 100),
+        'restaurantStripeFeeCents' => (int) round($restaurantStripeFee * 100),
+        'feeShareMode' => $feeShareMode,
+        'platformCommissionPercent' => $platformCommissionPercent,
+        'stripeFeeMode' => $stripeFeeMode,
+        'isClickAndCollect' => $isClickAndCollect,
+    ];
+}
+
+function stripeGetPaymentIntentChargeInfo(string $paymentIntentId, string $stripeSecretKey): array {
+    $url = 'https://api.stripe.com/v1/payment_intents/' . rawurlencode($paymentIntentId) . '?expand[]=latest_charge';
+    $resp = stripeGet($url, $stripeSecretKey);
+    if ($resp['error'] !== null || $resp['httpCode'] < 200 || $resp['httpCode'] >= 300 || !is_array($resp['data'])) {
+        $msg = $resp['data']['error']['message'] ?? ($resp['error'] ?? ('HTTP ' . $resp['httpCode']));
+        return ['ok' => false, 'error' => $msg];
+    }
+
+    $pi = $resp['data'];
+    $latestCharge = is_array($pi['latest_charge'] ?? null) ? $pi['latest_charge'] : [];
+    $chargeId = '';
+    if (!empty($latestCharge['id'])) {
+        $chargeId = (string) $latestCharge['id'];
+    } elseif (is_string($pi['latest_charge'] ?? null)) {
+        $chargeId = (string) $pi['latest_charge'];
+    }
+
+    $transferDataDest = is_array($pi['transfer_data'] ?? null) ? trim((string) ($pi['transfer_data']['destination'] ?? '')) : '';
+
+    return [
+        'ok' => true,
+        'status' => (string) ($pi['status'] ?? ''),
+        'hasLegacyTransferData' => ($transferDataDest !== ''),
+        'transferGroup' => (string) ($pi['transfer_group'] ?? ''),
+        'chargeId' => $chargeId,
+        'amountReceived' => (int) ($pi['amount_received'] ?? 0),
+        'amountRefunded' => (int) ($latestCharge['amount_refunded'] ?? 0),
+        'disputed' => !empty($latestCharge['disputed']),
+    ];
+}

@@ -76,16 +76,19 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         const commissionCents = Math.round(commissionEur * 100);
         const restaurantStripeFeeCents = Math.round(restaurantStripeFee * 100);
 
-        // Configuration de l'intent
-        let intentParams = {
+        // Separate Charges and Transfers : le paiement reste sur la plateforme OpenFood ;
+        // les virements livreur (livraison) et restaurant (J+5) sont effectués séparément.
+        const intentParams = {
             amount: amountInCents, // Stripe attend des centimes
             currency: "eur",
             capture_method: "manual",
             metadata: {
                 userId: context.auth.uid,
                 restaurantId: restaurantId,
+                connectMode: "separate_charges_and_transfers",
                 feeShareMode: feeShareMode,
                 stripeFeeMode: stripeFeeMode,
+                foodAmountCents: String(Math.round(foodAmount * 100)),
                 commissionCents: String(commissionCents),
                 restaurantStripeFeeCents: String(restaurantStripeFeeCents),
                 restaurantAmountCents: String(restaurantCents),
@@ -93,24 +96,11 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             },
         };
 
-        let routedToRestaurant = false;
-        // Si le restaurant a lié son compte Stripe Connect, on configure le routage
         if (isValidConnectId) {
             intentParams.metadata.restaurantStripeAccountId = stripeAccountId;
-            if (!hasExplicitFoodAmount) {
-                intentParams.metadata.legacySplitFallback = "true";
-            }
-            if (restaurantCents > 0) {
-                const transferData = { destination: stripeAccountId };
-                if (restaurantCents < amountInCents) {
-                    transferData.amount = restaurantCents;
-                }
-                intentParams = {
-                    ...intentParams,
-                    transfer_data: transferData,
-                };
-                routedToRestaurant = true;
-            }
+        }
+        if (!hasExplicitFoodAmount) {
+            intentParams.metadata.legacySplitFallback = "true";
         }
 
         const paymentIntent = await stripe.paymentIntents.create(intentParams);
@@ -118,8 +108,10 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         return {
             clientSecret: paymentIntent.client_secret,
             paymentIntentId: paymentIntent.id,
-            routedToRestaurant: routedToRestaurant,
-            restaurantStripeAccountId: routedToRestaurant ? stripeAccountId : null,
+            connectMode: "separate_charges_and_transfers",
+            routedToRestaurant: false,
+            restaurantTransferScheduled: Boolean(isValidConnectId && restaurantCents > 0),
+            restaurantStripeAccountId: isValidConnectId ? stripeAccountId : null,
             restaurantAmountCents: restaurantCents,
             platformShareCents: platformShareCents,
             feeShareMode: feeShareMode,

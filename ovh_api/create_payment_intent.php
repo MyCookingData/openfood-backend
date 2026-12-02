@@ -1,6 +1,6 @@
 <?php
 /**
- * OpenFood - API Création PaymentIntent Stripe (v2.2 - 78% restaurant / 22% OpenFood + per-restaurant rules)
+ * OpenFood - API Création PaymentIntent Stripe (v3.0 - Separate Charges and Transfers)
  */
 
 require_once __DIR__ . '/_stripe_config.php';
@@ -13,9 +13,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Payment API',
-        'version' => '2.2',
+        'version' => '3.0',
         'stripeConnect' => true,
-        'defaultSplit' => '78% restaurant / 22% OpenFood + 100% service fees',
+        'connectMode' => 'separate_charges_and_transfers',
+        'defaultSplit' => '78% products restaurant (J+5) / 100% delivery driver (on delivery) / platform remainder',
     ]);
 }
 
@@ -80,13 +81,22 @@ if ($restoResp['httpCode'] === 200 && is_array($restoResp['data']['fields'] ?? n
     $restaurantReceivesDeliveryFee = fsBool($f, 'restaurantReceivesDeliveryFee');
 }
 
-$hasExplicitFoodAmount = isset($input['restaurantAmount']) && is_numeric($input['restaurantAmount']);
-$foodAmount = $hasExplicitFoodAmount
-    ? max(0.0, min($safeTotal, round(floatval($input['restaurantAmount']), 2)))
-    : $safeTotal;
 $deliveryFee = (isset($input['deliveryFee']) && is_numeric($input['deliveryFee']))
     ? max(0.0, round(floatval($input['deliveryFee']), 2))
     : 0.0;
+$managementFee = (isset($input['managementFee']) && is_numeric($input['managementFee']))
+    ? max(0.0, round(floatval($input['managementFee']), 2))
+    : 0.0;
+$smallOrderFee = (isset($input['smallOrderFee']) && is_numeric($input['smallOrderFee']))
+    ? max(0.0, round(floatval($input['smallOrderFee']), 2))
+    : 0.0;
+
+$hasExplicitFoodAmount = isset($input['restaurantAmount']) && is_numeric($input['restaurantAmount']);
+if ($hasExplicitFoodAmount) {
+    $foodAmount = max(0.0, min($safeTotal, round(floatval($input['restaurantAmount']), 2)));
+} else {
+    $foodAmount = max(0.0, round($safeTotal - $deliveryFee - $managementFee - $smallOrderFee, 2));
+}
 
 $estimatedStripeFee = min($safeTotal, round(($safeTotal * 0.015) + 0.25, 2));
 if ($stripeFeeMode === 'split_50') {
@@ -109,7 +119,8 @@ if ($feeShareMode === 'full_total') {
 
 $restaurantTransferEur = max(0.0, min($safeTotal, round($baseRestaurant - $restaurantStripeFee, 2)));
 $restaurantCents = max(0, min($amountInCents, (int) round($restaurantTransferEur * 100)));
-$platformShareCents = $amountInCents - $restaurantCents;
+$driverDeliveryFeeCents = ($restaurantReceivesDeliveryFee) ? 0 : max(0, (int) round($deliveryFee * 100));
+$platformShareCents = max(0, $amountInCents - $restaurantCents - $driverDeliveryFeeCents);
 $commissionCents = (int) round($commissionEur * 100);
 $restaurantStripeFeeCents = (int) round($restaurantStripeFee * 100);
 
@@ -120,27 +131,22 @@ $postFields = [
     'metadata[restaurantId]' => $restaurantId,
     'metadata[userId]' => $userId,
     'metadata[source]' => 'openfood_mobile_app',
+    'metadata[connectMode]' => 'separate_charges_and_transfers',
     'metadata[feeShareMode]' => $feeShareMode,
     'metadata[stripeFeeMode]' => $stripeFeeMode,
+    'metadata[foodAmountCents]' => (string) ((int) round($foodAmount * 100)),
     'metadata[commissionCents]' => (string) $commissionCents,
     'metadata[restaurantStripeFeeCents]' => (string) $restaurantStripeFeeCents,
     'metadata[restaurantAmountCents]' => (string) $restaurantCents,
+    'metadata[driverDeliveryFeeCents]' => (string) $driverDeliveryFeeCents,
     'metadata[platformShareCents]' => (string) $platformShareCents,
 ];
 
-$routedToRestaurant = false;
 if ($stripeAccountId !== '') {
     $postFields['metadata[restaurantStripeAccountId]'] = $stripeAccountId;
-    if (!$hasExplicitFoodAmount) {
-        $postFields['metadata[legacySplitFallback]'] = 'true';
-    }
-    if ($restaurantCents > 0) {
-        $postFields['transfer_data[destination]'] = $stripeAccountId;
-        if ($restaurantCents < $amountInCents) {
-            $postFields['transfer_data[amount]'] = $restaurantCents;
-        }
-        $routedToRestaurant = true;
-    }
+}
+if (!$hasExplicitFoodAmount) {
+    $postFields['metadata[legacySplitFallback]'] = 'true';
 }
 
 foreach (['deliveryFee' => 'deliveryFeeCents', 'managementFee' => 'managementFeeCents', 'smallOrderFee' => 'smallOrderFeeCents'] as $field => $metaKey) {
@@ -161,9 +167,12 @@ if ($httpCode >= 200 && $httpCode < 300 && isset($responseData['client_secret'])
         'success' => true,
         'clientSecret' => $responseData['client_secret'],
         'paymentIntentId' => $responseData['id'],
-        'routedToRestaurant' => $routedToRestaurant,
-        'restaurantStripeAccountId' => $routedToRestaurant ? $stripeAccountId : null,
+        'connectMode' => 'separate_charges_and_transfers',
+        'routedToRestaurant' => false,
+        'restaurantTransferScheduled' => ($stripeAccountId !== '' && $restaurantCents > 0),
+        'restaurantStripeAccountId' => $stripeAccountId !== '' ? $stripeAccountId : null,
         'restaurantAmountCents' => $restaurantCents,
+        'driverDeliveryFeeCents' => $driverDeliveryFeeCents,
         'platformShareCents' => $platformShareCents,
         'feeShareMode' => $feeShareMode,
         'platformCommissionPercent' => $platformCommissionPercent,

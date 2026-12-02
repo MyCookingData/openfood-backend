@@ -1,4 +1,4 @@
-<FilesMatch "^_.*\.(php|json)$">
+<FilesMatch "^(_.*|cron_.*)\.(php|json)$">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

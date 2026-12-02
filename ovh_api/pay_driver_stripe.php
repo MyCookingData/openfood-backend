@@ -13,7 +13,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Driver Payout API',
-        'version' => '1.1',
+        'version' => '1.2',
+        'connectMode' => 'separate_charges_and_transfers',
     ]);
 }
 
@@ -75,12 +76,13 @@ foreach ($orderIds as $orderId) {
         continue;
     }
 
-    $customPayout = fsNum($f, 'driverPayout');
+    // Always prioritize deliveryFee so stale/inflated legacy driverPayout (+10%) is never paid out
     $deliveryFee = fsNum($f, 'deliveryFee');
-    if ($customPayout !== null && $customPayout > 0) {
-        $payoutEur = round($customPayout, 2);
-    } elseif ($deliveryFee !== null) {
+    $customPayout = fsNum($f, 'driverPayout');
+    if ($deliveryFee !== null) {
         $payoutEur = round(max(0.0, $deliveryFee), 2);
+    } elseif ($customPayout !== null && $customPayout > 0) {
+        $payoutEur = round($customPayout, 2);
     } else {
         // Repli uniquement pour les anciennes commandes sans deliveryFee enregistré
         $payoutEur = 2.50;
@@ -95,6 +97,7 @@ foreach ($orderIds as $orderId) {
         'id' => $orderId,
         'payoutEur' => $payoutEur,
         'payoutCents' => $payoutCents,
+        'paymentIntentId' => trim(fsStr($f, 'stripePaymentIntentId')),
     ];
     $totalCents += $payoutCents;
 }
@@ -110,7 +113,9 @@ if (count($validOrders) === 0 || $totalCents <= 0) {
 $validOrderIds = array_map(fn($o) => $o['id'], $validOrders);
 $sortedIds = $validOrderIds;
 sort($sortedIds, SORT_STRING);
-$idempotencyKey = 'driver_payout_' . hash('sha256', $driverId . '|' . implode(',', $sortedIds));
+$idempotencyKey = (count($validOrders) === 1)
+    ? ('order_driver_transfer_' . $validOrders[0]['id'])
+    : ('driver_payout_' . hash('sha256', $driverId . '|' . implode(',', $sortedIds)));
 
 $transferFields = [
     'amount' => $totalCents,
@@ -122,6 +127,20 @@ $transferFields = [
     'metadata[orderIds]' => substr(implode(',', $sortedIds), 0, 450),
     'metadata[initiatedByAdmin]' => $callerUid,
 ];
+
+if (count($validOrders) === 1) {
+    $singlePi = $validOrders[0]['paymentIntentId'] ?? '';
+    $transferFields['transfer_group'] = 'order_' . $validOrders[0]['id'];
+    if ($singlePi !== '' && preg_match('/^pi_[A-Za-z0-9]+$/', $singlePi)) {
+        $piInfo = stripeGetPaymentIntentChargeInfo($singlePi, $stripeSecretKey);
+        if ($piInfo['ok'] && !$piInfo['hasLegacyTransferData'] && $piInfo['status'] === 'succeeded' && $piInfo['chargeId'] !== '') {
+            $transferFields['source_transaction'] = $piInfo['chargeId'];
+            if ($piInfo['transferGroup'] !== '') {
+                $transferFields['transfer_group'] = $piInfo['transferGroup'];
+            }
+        }
+    }
+}
 
 $stripeResp = stripePost(
     'https://api.stripe.com/v1/transfers',
@@ -168,8 +187,9 @@ foreach ($validOrders as $o) {
             'driverPaidAt' => ['timestampValue' => $paidAtIso],
             'driverPayout' => ['doubleValue' => floatval($o['payoutEur'])],
             'driverStripeTransferId' => ['stringValue' => $transferId],
+            'driverTransferStatus' => ['stringValue' => 'transferred'],
         ],
-        ['driverPaid', 'driverPaidAt', 'driverPayout', 'driverStripeTransferId']
+        ['driverPaid', 'driverPaidAt', 'driverPayout', 'driverStripeTransferId', 'driverTransferStatus']
     );
     if ($patchResp['httpCode'] >= 200 && $patchResp['httpCode'] < 300) {
         $firestoreUpdatedCount++;
