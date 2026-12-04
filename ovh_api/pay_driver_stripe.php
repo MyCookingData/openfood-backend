@@ -13,7 +13,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Driver Payout API',
-        'version' => '1.2',
+        'version' => '1.3',
         'connectMode' => 'separate_charges_and_transfers',
     ]);
 }
@@ -82,7 +82,13 @@ foreach ($orderIds as $orderId) {
     if ($deliveryFee !== null) {
         $payoutEur = round(max(0.0, $deliveryFee), 2);
     } elseif ($customPayout !== null && $customPayout > 0) {
-        $payoutEur = round($customPayout, 2);
+        $orderTotal = round((float) (fsNum($f, 'totalAmount') ?? 0.0), 2);
+        $expectedLegacyInflated = round(2.50 + ($orderTotal * 0.10), 2);
+        if ($orderTotal > 0 && abs($customPayout - $expectedLegacyInflated) <= 0.02) {
+            $payoutEur = 2.50;
+        } else {
+            $payoutEur = round($customPayout, 2);
+        }
     } else {
         // Repli uniquement pour les anciennes commandes sans deliveryFee enregistré
         $payoutEur = 2.50;
