@@ -346,7 +346,7 @@ if (!$isClickAndCollect) {
     $summaryRowsHtml .= '<tr><td style="padding:5px 0; color:#4A5568; font-size:14px;">Frais de livraison</td><td style="padding:5px 0; text-align:right; font-size:14px;">' . ($deliveryFeeVal > 0 ? fmtEur($deliveryFeeVal) : 'Offerts') . '</td></tr>';
 }
 if ($smallOrderFee > 0) {
-    $summaryRowsHtml .= '<tr><td style="padding:5px 0; color:#4A5568; font-size:14px;">Supplément petite commande</td><td style="padding:5px 0; text-align:right; font-size:14px;">' . fmtEur($smallOrderFee) . '</td></tr>';
+    $summaryRowsHtml .= '<tr><td style="padding:5px 0; color:#4A5568; font-size:14px;">Frais petite commande</td><td style="padding:5px 0; text-align:right; font-size:14px;">' . fmtEur($smallOrderFee) . '</td></tr>';
 }
 if ($managementFee > 0) {
     $summaryRowsHtml .= '<tr><td style="padding:5px 0; color:#4A5568; font-size:14px;">Frais de service (5 %)</td><td style="padding:5px 0; text-align:right; font-size:14px;">' . fmtEur($managementFee) . '</td></tr>';
