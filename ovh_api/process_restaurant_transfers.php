@@ -77,6 +77,7 @@ function executeRestaurantTransfersBatch(
     $skippedNotDueCount = 0;
     $skippedLegacyCount = 0;
     $skippedNoAccountCount = 0;
+    $skippedHoldCount = 0;
     $blockedCount = 0;
     $failedCount = 0;
     $totalTransferredCents = 0;
@@ -92,6 +93,16 @@ function executeRestaurantTransfersBatch(
         $scannedDelivered++;
 
         if (fsBool($f, 'restaurantPaid') || trim(fsStr($f, 'restaurantStripeTransferId')) !== '') {
+            continue;
+        }
+
+        if (fsBool($f, 'payoutHold')) {
+            $skippedHoldCount++;
+            $results[] = [
+                'orderId' => $orderId,
+                'status' => 'on_hold',
+                'reason' => trim(fsStr($f, 'payoutHoldReason')),
+            ];
             continue;
         }
 
@@ -315,6 +326,7 @@ function executeRestaurantTransfersBatch(
             'skippedNotDueCount' => $skippedNotDueCount,
             'skippedLegacyCount' => $skippedLegacyCount,
             'skippedNoAccountCount' => $skippedNoAccountCount,
+            'skippedHoldCount' => $skippedHoldCount,
             'blockedCount' => $blockedCount,
             'failedCount' => $failedCount,
             'totalTransferredEur' => round($totalTransferredCents / 100.0, 2),

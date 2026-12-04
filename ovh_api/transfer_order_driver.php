@@ -120,6 +120,18 @@ if ($alreadyPaid || $existingDriverTransferId !== '') {
     ]);
 }
 
+if (fsBool($f, 'payoutHold')) {
+    $baseOrderPatch['driverTransferStatus'] = ['stringValue' => 'on_hold'];
+    $baseMask[] = 'driverTransferStatus';
+    firestorePatchFields($firebaseProjectId, 'orders', $orderId, $adminToken, $baseOrderPatch, $baseMask);
+    sendJsonResponse(200, [
+        'success' => true,
+        'transferred' => false,
+        'skipped' => true,
+        'reason' => 'order_on_hold',
+    ]);
+}
+
 if ($driverId === '') {
     $baseOrderPatch['driverTransferStatus'] = ['stringValue' => 'skipped'];
     $baseMask[] = 'driverTransferStatus';
