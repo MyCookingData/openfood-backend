@@ -15,7 +15,17 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
         throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté pour initier un paiement.");
     }
 
-    const { restaurantId, amount, restaurantAmount, deliveryFee } = data;
+    const {
+        restaurantId,
+        amount,
+        restaurantAmount,
+        subtotalAmount,
+        deliveryFee,
+        discountAmount,
+        promoCodeId,
+        promoFundedBy: inputPromoFundedBy,
+        promoTarget: inputPromoTarget,
+    } = data;
 
     if (!restaurantId || typeof amount !== "number" || amount <= 0 || amount > 10000) {
         throw new functions.https.HttpsError("invalid-argument", "restaurantId et un montant valide sont requis.");
@@ -48,10 +58,51 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             : 0;
         const restoDelivery = restoData.restaurantReceivesDeliveryFee === true;
 
+        let promoTarget = typeof inputPromoTarget === "string" ? inputPromoTarget.trim() : "";
+        let promoFundedBy = typeof inputPromoFundedBy === "string" ? inputPromoFundedBy.trim() : "";
+        const cleanPromoId = typeof promoCodeId === "string" ? promoCodeId.trim() : "";
+        if (cleanPromoId) {
+            try {
+                const promoDoc = await admin.firestore().collection("promo_codes").doc(cleanPromoId).get();
+                if (promoDoc.exists) {
+                    const promoData = promoDoc.data() || {};
+                    if (typeof promoData.discountTarget === "string" && promoData.discountTarget.trim()) {
+                        promoTarget = promoData.discountTarget.trim();
+                    }
+                    if (typeof promoData.fundedBy === "string" && promoData.fundedBy.trim()) {
+                        promoFundedBy = promoData.fundedBy.trim();
+                    }
+                }
+            } catch (_) {}
+        }
+
+        const isDeliveryPromo = promoTarget === "delivery_fee";
+        if (isDeliveryPromo) {
+            promoFundedBy = "openfood";
+        } else if (!["openfood", "shared", "restaurant"].includes(promoFundedBy)) {
+            promoFundedBy = "shared";
+        }
+
+        const safeDiscount = (typeof discountAmount === "number" && Number.isFinite(discountAmount))
+            ? Math.max(0, round2(discountAmount))
+            : 0;
+        const hasExplicitSubtotal = typeof subtotalAmount === "number" && Number.isFinite(subtotalAmount) && subtotalAmount > 0;
         const hasExplicitFoodAmount = typeof restaurantAmount === "number" && Number.isFinite(restaurantAmount);
-        const foodAmount = hasExplicitFoodAmount
-            ? Math.max(0, Math.min(safeTotal, round2(restaurantAmount)))
-            : safeTotal;
+
+        let foodGrossAmount;
+        let foodAmount;
+        if (hasExplicitSubtotal) {
+            foodGrossAmount = Math.max(0, round2(subtotalAmount));
+            const foodNetDiscount = isDeliveryPromo ? 0 : Math.min(foodGrossAmount, safeDiscount);
+            foodAmount = Math.max(0, round2(foodGrossAmount - foodNetDiscount));
+        } else if (hasExplicitFoodAmount) {
+            foodAmount = Math.max(0, Math.min(safeTotal, round2(restaurantAmount)));
+            foodGrossAmount = isDeliveryPromo ? foodAmount : round2(foodAmount + safeDiscount);
+        } else {
+            foodAmount = safeTotal;
+            foodGrossAmount = isDeliveryPromo ? safeTotal : round2(safeTotal + safeDiscount);
+        }
+
         const safeDeliveryFee = (typeof deliveryFee === "number" && Number.isFinite(deliveryFee))
             ? Math.max(0, round2(deliveryFee))
             : 0;
@@ -61,18 +112,40 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             ? round2(estimatedStripeFee * 0.5)
             : (stripeFeeMode === "restaurant" ? estimatedStripeFee : 0);
 
+        const deliveryToRestaurant = restoDelivery ? safeDeliveryFee : 0;
         let commissionEur = 0;
         let baseRestaurant = safeTotal;
         if (feeShareMode !== "full_total") {
-            commissionEur = feeShareMode === "commission"
-                ? round2((foodAmount * (commPercent / 100)) + commFixed)
-                : 0;
-            baseRestaurant = foodAmount - commissionEur + (restoDelivery ? safeDeliveryFee : 0);
+            if (promoFundedBy === "openfood" && safeDiscount > 0) {
+                commissionEur = feeShareMode === "commission"
+                    ? round2((foodGrossAmount * (commPercent / 100)) + commFixed)
+                    : 0;
+                baseRestaurant = Math.max(0, foodGrossAmount - commissionEur) + deliveryToRestaurant;
+            } else if (promoFundedBy === "restaurant" && safeDiscount > 0) {
+                commissionEur = feeShareMode === "commission"
+                    ? round2((foodGrossAmount * (commPercent / 100)) + commFixed)
+                    : 0;
+                baseRestaurant = Math.max(0, foodGrossAmount - commissionEur - safeDiscount) + deliveryToRestaurant;
+            } else {
+                commissionEur = feeShareMode === "commission"
+                    ? round2((foodAmount * (commPercent / 100)) + commFixed)
+                    : 0;
+                baseRestaurant = Math.max(0, foodAmount - commissionEur) + deliveryToRestaurant;
+            }
         }
 
-        const restaurantTransferEur = Math.max(0, Math.min(safeTotal, round2(baseRestaurant - restaurantStripeFee)));
-        const restaurantCents = Math.max(0, Math.min(amountInCents, Math.round(restaurantTransferEur * 100)));
-        const platformShareCents = amountInCents - restaurantCents;
+        const restaurantTransferEur = promoFundedBy === "openfood"
+            ? Math.max(0, round2(baseRestaurant - restaurantStripeFee))
+            : Math.max(0, Math.min(safeTotal, round2(baseRestaurant - restaurantStripeFee)));
+        const restaurantCents = promoFundedBy === "openfood"
+            ? Math.max(0, Math.round(restaurantTransferEur * 100))
+            : Math.max(0, Math.min(amountInCents, Math.round(restaurantTransferEur * 100)));
+        const driverDeliveryFeeCents = restoDelivery ? 0 : Math.max(0, Math.round(safeDeliveryFee * 100));
+        const rawPlatformShareCents = amountInCents - restaurantCents - driverDeliveryFeeCents;
+        const platformShareCents = promoFundedBy === "openfood"
+            ? rawPlatformShareCents
+            : Math.max(0, rawPlatformShareCents);
+        const requiresPlatformBalanceFunding = (restaurantCents + driverDeliveryFeeCents) > amountInCents;
         const commissionCents = Math.round(commissionEur * 100);
         const restaurantStripeFeeCents = Math.round(restaurantStripeFee * 100);
 
@@ -88,18 +161,29 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
                 connectMode: "separate_charges_and_transfers",
                 feeShareMode: feeShareMode,
                 stripeFeeMode: stripeFeeMode,
+                foodGrossAmountCents: String(Math.round(foodGrossAmount * 100)),
                 foodAmountCents: String(Math.round(foodAmount * 100)),
+                discountCents: String(Math.round(safeDiscount * 100)),
+                promoFundedBy: promoFundedBy,
                 commissionCents: String(commissionCents),
                 restaurantStripeFeeCents: String(restaurantStripeFeeCents),
                 restaurantAmountCents: String(restaurantCents),
+                driverDeliveryFeeCents: String(driverDeliveryFeeCents),
                 platformShareCents: String(platformShareCents),
+                requiresPlatformBalanceFunding: requiresPlatformBalanceFunding ? "true" : "false",
             },
         };
 
+        if (cleanPromoId) {
+            intentParams.metadata.promoCodeId = cleanPromoId;
+        }
+        if (promoTarget) {
+            intentParams.metadata.promoTarget = promoTarget;
+        }
         if (isValidConnectId) {
             intentParams.metadata.restaurantStripeAccountId = stripeAccountId;
         }
-        if (!hasExplicitFoodAmount) {
+        if (!hasExplicitFoodAmount && !hasExplicitSubtotal) {
             intentParams.metadata.legacySplitFallback = "true";
         }
 
@@ -113,6 +197,11 @@ exports.createOrderPaymentIntent = functions.https.onCall(async (data, context) 
             restaurantTransferScheduled: Boolean(isValidConnectId && restaurantCents > 0),
             restaurantStripeAccountId: isValidConnectId ? stripeAccountId : null,
             restaurantAmountCents: restaurantCents,
+            driverDeliveryFeeCents: driverDeliveryFeeCents,
+            platformShareCents: platformShareCents,
+            promoFundedBy: promoFundedBy,
+            promoTarget: promoTarget,
+            requiresPlatformBalanceFunding: requiresPlatformBalanceFunding,
             platformShareCents: platformShareCents,
             feeShareMode: feeShareMode,
         };

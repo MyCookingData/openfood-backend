@@ -73,7 +73,16 @@ if ($restoId !== '') {
     }
 }
 
-$split = computeAuthoritativeOrderSplit($f, $restoFields);
+$promoId = trim(fsStr($f, 'promoCodeId'));
+$promoFields = [];
+if ($promoId !== '') {
+    $promoDoc = firestoreGetDocument($firebaseProjectId, 'promo_codes', $promoId, $adminToken);
+    if ($promoDoc['httpCode'] === 200 && is_array($promoDoc['data']['fields'] ?? null)) {
+        $promoFields = $promoDoc['data']['fields'];
+    }
+}
+
+$split = computeAuthoritativeOrderSplit($f, $restoFields, $promoFields);
 $piId = trim(fsStr($f, 'stripePaymentIntentId'));
 $hasLivePi = ($piId !== '' && preg_match('/^pi_[A-Za-z0-9]+$/', $piId));
 

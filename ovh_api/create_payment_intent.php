@@ -1,6 +1,6 @@
 <?php
 /**
- * OpenFood - API Création PaymentIntent Stripe (v3.0 - Separate Charges and Transfers)
+ * OpenFood - API Création PaymentIntent Stripe (v3.1 - Separate Charges and Transfers + Financement Promo)
  */
 
 require_once __DIR__ . '/_stripe_config.php';
@@ -13,9 +13,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Stripe Payment API',
-        'version' => '3.0',
+        'version' => '3.1',
         'stripeConnect' => true,
         'connectMode' => 'separate_charges_and_transfers',
+        'promoFundingSupported' => true,
         'defaultSplit' => '78% products restaurant (J+5) / 100% delivery driver (on delivery) / platform remainder',
     ]);
 }
@@ -90,12 +91,50 @@ $managementFee = (isset($input['managementFee']) && is_numeric($input['managemen
 $smallOrderFee = (isset($input['smallOrderFee']) && is_numeric($input['smallOrderFee']))
     ? max(0.0, round(floatval($input['smallOrderFee']), 2))
     : 0.0;
+$discountAmount = (isset($input['discountAmount']) && is_numeric($input['discountAmount']))
+    ? max(0.0, round(floatval($input['discountAmount']), 2))
+    : 0.0;
 
+$promoCodeId = isset($input['promoCodeId']) ? trim((string) $input['promoCodeId']) : '';
+$promoTarget = isset($input['promoTarget']) ? trim((string) $input['promoTarget']) : '';
+$promoFundedBy = isset($input['promoFundedBy']) ? trim((string) $input['promoFundedBy']) : '';
+
+if ($promoCodeId !== '' && preg_match('/^[A-Za-z0-9_\-]+$/', $promoCodeId)) {
+    $promoResp = firestoreGetDocument($firebaseProjectId, 'promo_codes', $promoCodeId);
+    if ($promoResp['httpCode'] === 200 && is_array($promoResp['data']['fields'] ?? null)) {
+        $pf = $promoResp['data']['fields'];
+        $dbTarget = trim(fsStr($pf, 'discountTarget'));
+        if ($dbTarget !== '') {
+            $promoTarget = $dbTarget;
+        }
+        $dbFunded = trim(fsStr($pf, 'fundedBy'));
+        if ($dbFunded !== '') {
+            $promoFundedBy = $dbFunded;
+        }
+    }
+}
+
+$isDeliveryPromo = ($promoTarget === 'delivery_fee');
+if ($isDeliveryPromo) {
+    $promoFundedBy = 'openfood';
+} elseif (!in_array($promoFundedBy, ['openfood', 'shared', 'restaurant'], true)) {
+    $promoFundedBy = 'shared';
+}
+
+$hasExplicitSubtotal = isset($input['subtotalAmount']) && is_numeric($input['subtotalAmount']) && floatval($input['subtotalAmount']) > 0;
 $hasExplicitFoodAmount = isset($input['restaurantAmount']) && is_numeric($input['restaurantAmount']);
-if ($hasExplicitFoodAmount) {
+
+if ($hasExplicitSubtotal) {
+    $foodGrossAmount = max(0.0, round(floatval($input['subtotalAmount']), 2));
+    $foodNetDiscount = $isDeliveryPromo ? 0.0 : min($foodGrossAmount, $discountAmount);
+    $foodAmount = max(0.0, round($foodGrossAmount - $foodNetDiscount, 2));
+} elseif ($hasExplicitFoodAmount) {
     $foodAmount = max(0.0, min($safeTotal, round(floatval($input['restaurantAmount']), 2)));
+    $foodGrossAmount = $isDeliveryPromo ? $foodAmount : round($foodAmount + $discountAmount, 2);
 } else {
-    $foodAmount = max(0.0, round($safeTotal - $deliveryFee - $managementFee - $smallOrderFee, 2));
+    $inferredNet = max(0.0, round($safeTotal - $deliveryFee - $managementFee - $smallOrderFee, 2));
+    $foodAmount = $inferredNet;
+    $foodGrossAmount = $isDeliveryPromo ? $inferredNet : round($inferredNet + $discountAmount, 2);
 }
 
 $estimatedStripeFee = min($safeTotal, round(($safeTotal * 0.015) + 0.25, 2));
@@ -107,20 +146,40 @@ if ($stripeFeeMode === 'split_50') {
     $restaurantStripeFee = 0.0;
 }
 
+$deliveryToRestaurant = $restaurantReceivesDeliveryFee ? $deliveryFee : 0.0;
 if ($feeShareMode === 'full_total') {
     $commissionEur = 0.0;
     $baseRestaurant = $safeTotal;
+} elseif ($promoFundedBy === 'openfood' && $discountAmount > 0.0) {
+    $commissionEur = ($feeShareMode === 'commission')
+        ? round(($foodGrossAmount * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
+        : 0.0;
+    $baseRestaurant = max(0.0, $foodGrossAmount - $commissionEur) + $deliveryToRestaurant;
+} elseif ($promoFundedBy === 'restaurant' && $discountAmount > 0.0) {
+    $commissionEur = ($feeShareMode === 'commission')
+        ? round(($foodGrossAmount * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
+        : 0.0;
+    $baseRestaurant = max(0.0, $foodGrossAmount - $commissionEur - $discountAmount) + $deliveryToRestaurant;
 } else {
     $commissionEur = ($feeShareMode === 'commission')
         ? round(($foodAmount * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
         : 0.0;
-    $baseRestaurant = $foodAmount - $commissionEur + ($restaurantReceivesDeliveryFee ? $deliveryFee : 0.0);
+    $baseRestaurant = max(0.0, $foodAmount - $commissionEur) + $deliveryToRestaurant;
 }
 
-$restaurantTransferEur = max(0.0, min($safeTotal, round($baseRestaurant - $restaurantStripeFee, 2)));
-$restaurantCents = max(0, min($amountInCents, (int) round($restaurantTransferEur * 100)));
+if ($promoFundedBy === 'openfood') {
+    $restaurantTransferEur = max(0.0, round($baseRestaurant - $restaurantStripeFee, 2));
+    $restaurantCents = max(0, (int) round($restaurantTransferEur * 100));
+} else {
+    $restaurantTransferEur = max(0.0, min($safeTotal, round($baseRestaurant - $restaurantStripeFee, 2)));
+    $restaurantCents = max(0, min($amountInCents, (int) round($restaurantTransferEur * 100)));
+}
 $driverDeliveryFeeCents = ($restaurantReceivesDeliveryFee) ? 0 : max(0, (int) round($deliveryFee * 100));
-$platformShareCents = max(0, $amountInCents - $restaurantCents - $driverDeliveryFeeCents);
+$platformShareCents = $amountInCents - $restaurantCents - $driverDeliveryFeeCents;
+if ($promoFundedBy !== 'openfood') {
+    $platformShareCents = max(0, $platformShareCents);
+}
+$requiresPlatformBalanceFunding = (($restaurantCents + $driverDeliveryFeeCents) > $amountInCents);
 $commissionCents = (int) round($commissionEur * 100);
 $restaurantStripeFeeCents = (int) round($restaurantStripeFee * 100);
 
@@ -134,18 +193,29 @@ $postFields = [
     'metadata[connectMode]' => 'separate_charges_and_transfers',
     'metadata[feeShareMode]' => $feeShareMode,
     'metadata[stripeFeeMode]' => $stripeFeeMode,
+    'metadata[foodGrossAmountCents]' => (string) ((int) round($foodGrossAmount * 100)),
     'metadata[foodAmountCents]' => (string) ((int) round($foodAmount * 100)),
+    'metadata[discountCents]' => (string) ((int) round($discountAmount * 100)),
+    'metadata[promoFundedBy]' => $promoFundedBy,
     'metadata[commissionCents]' => (string) $commissionCents,
     'metadata[restaurantStripeFeeCents]' => (string) $restaurantStripeFeeCents,
     'metadata[restaurantAmountCents]' => (string) $restaurantCents,
     'metadata[driverDeliveryFeeCents]' => (string) $driverDeliveryFeeCents,
     'metadata[platformShareCents]' => (string) $platformShareCents,
+    'metadata[requiresPlatformBalanceFunding]' => $requiresPlatformBalanceFunding ? 'true' : 'false',
 ];
+
+if ($promoCodeId !== '') {
+    $postFields['metadata[promoCodeId]'] = $promoCodeId;
+}
+if ($promoTarget !== '') {
+    $postFields['metadata[promoTarget]'] = $promoTarget;
+}
 
 if ($stripeAccountId !== '') {
     $postFields['metadata[restaurantStripeAccountId]'] = $stripeAccountId;
 }
-if (!$hasExplicitFoodAmount) {
+if (!$hasExplicitFoodAmount && !$hasExplicitSubtotal) {
     $postFields['metadata[legacySplitFallback]'] = 'true';
 }
 
@@ -176,6 +246,9 @@ if ($httpCode >= 200 && $httpCode < 300 && isset($responseData['client_secret'])
         'platformShareCents' => $platformShareCents,
         'feeShareMode' => $feeShareMode,
         'platformCommissionPercent' => $platformCommissionPercent,
+        'promoFundedBy' => $promoFundedBy,
+        'promoTarget' => $promoTarget,
+        'requiresPlatformBalanceFunding' => $requiresPlatformBalanceFunding,
     ]);
 }
 

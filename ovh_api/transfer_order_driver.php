@@ -88,7 +88,16 @@ if ($orderStatus !== 3) {
     sendJsonResponse(409, ['success' => false, 'error' => 'La commande doit être au statut Livré (3) pour virer le livreur.']);
 }
 
-$split = computeAuthoritativeOrderSplit($f, $restoFields);
+$promoId = trim(fsStr($f, 'promoCodeId'));
+$promoFields = [];
+if ($promoId !== '') {
+    $promoDoc = firestoreGetDocument($firebaseProjectId, 'promo_codes', $promoId, $adminToken);
+    if ($promoDoc['httpCode'] === 200 && is_array($promoDoc['data']['fields'] ?? null)) {
+        $promoFields = $promoDoc['data']['fields'];
+    }
+}
+
+$split = computeAuthoritativeOrderSplit($f, $restoFields, $promoFields);
 
 // Initialize restaurant transfer status to scheduled when separate charges apply and not yet settled
 $existingRestoStatus = trim(fsStr($f, 'restaurantTransferStatus'));
@@ -101,6 +110,14 @@ $baseOrderPatch = [
     'feeShareMode' => ['stringValue' => $split['feeShareMode']],
 ];
 $baseMask = ['stripeConnectMode', 'restaurantAmount', 'platformShareAmount', 'feeShareMode'];
+if ($promoId !== '' || trim(fsStr($f, 'promoFundedBy')) !== '') {
+    $baseOrderPatch['promoFundedBy'] = ['stringValue' => $split['promoFundedBy']];
+    $baseMask[] = 'promoFundedBy';
+    if ($split['promoTarget'] !== '') {
+        $baseOrderPatch['promoTarget'] = ['stringValue' => $split['promoTarget']];
+        $baseMask[] = 'promoTarget';
+    }
+}
 
 if (!$existingRestoPaid && $existingRestoTransferId === '' && $existingRestoStatus === '' && $split['restaurantCents'] > 0) {
     $baseOrderPatch['restaurantTransferStatus'] = ['stringValue' => 'scheduled'];
@@ -226,7 +243,7 @@ $transferFields = [
     'metadata[triggeredByUid]' => $callerUid,
 ];
 
-if (!$piInfo['hasLegacyTransferData'] && $piInfo['chargeId'] !== '') {
+if (!$piInfo['hasLegacyTransferData'] && $piInfo['chargeId'] !== '' && $split['driverCents'] <= $split['totalCents']) {
     $transferFields['source_transaction'] = $piInfo['chargeId'];
 }
 

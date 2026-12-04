@@ -404,10 +404,10 @@ function firestoreRunQuery(string $projectId, array $structuredQuery, string $ac
 
 /**
  * Computes authoritative per-order payouts for Separate Charges and Transfers.
- * Restaurant gets products * (1 - commission) [- optional Stripe share].
+ * Restaurant gets products * (1 - commission) [- optional Stripe share] adjusted by promo funding.
  * Driver gets 100% of deliveryFee (0 if Click & Collect or restaurantReceivesDeliveryFee).
  */
-function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields = []): array {
+function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields = [], array $promoFields = []): array {
     $totalEur = max(0.0, round((float) (fsNum($orderFields, 'totalAmount') ?? 0.0), 2));
     $totalCents = (int) round($totalEur * 100);
 
@@ -444,11 +444,31 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
     $smallOrderFee = max(0.0, round((float) (fsNum($orderFields, 'smallOrderFee') ?? 0.0), 2));
     $discountAmount = max(0.0, round((float) (fsNum($orderFields, 'discountAmount') ?? 0.0), 2));
 
-    if ($itemsSubtotalTTC <= 0.0 && $totalEur > 0.0) {
-        $itemsSubtotalTTC = max(0.0, round($totalEur - max(0.0, $deliveryFeeField ?? 0.0) - $managementFee - $smallOrderFee, 2));
+    $promoTarget = trim(fsStr($promoFields, 'discountTarget'));
+    if ($promoTarget === '') {
+        $promoTarget = trim(fsStr($orderFields, 'promoTarget'));
+    }
+    $promoFundedBy = trim(fsStr($promoFields, 'fundedBy'));
+    if ($promoFundedBy === '') {
+        $promoFundedBy = trim(fsStr($orderFields, 'promoFundedBy'));
+    }
+    $isDeliveryPromo = ($promoTarget === 'delivery_fee');
+    if ($isDeliveryPromo) {
+        $promoFundedBy = 'openfood';
+    } elseif (!in_array($promoFundedBy, ['openfood', 'shared', 'restaurant'], true)) {
+        $promoFundedBy = 'shared';
     }
 
-    $foodAmount = max(0.0, min($totalEur, round($itemsSubtotalTTC - $discountAmount, 2)));
+    if ($itemsSubtotalTTC <= 0.0 && $totalEur > 0.0) {
+        $inferredNet = max(0.0, round($totalEur - max(0.0, $deliveryFeeField ?? 0.0) - $managementFee - $smallOrderFee, 2));
+        $itemsSubtotalTTC = $isDeliveryPromo ? $inferredNet : round($inferredNet + $discountAmount, 2);
+    }
+
+    $foodNetDiscount = $isDeliveryPromo ? 0.0 : min($itemsSubtotalTTC, $discountAmount);
+    $foodNetAmount = max(0.0, round($itemsSubtotalTTC - $foodNetDiscount, 2));
+    $foodAmount = ($promoFundedBy === 'openfood')
+        ? $foodNetAmount
+        : max(0.0, min($totalEur, $foodNetAmount));
 
     $feeShareMode = 'commission';
     $rawMode = trim(fsStr($restoFields, 'feeShareMode'));
@@ -491,18 +511,34 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
         $restaurantStripeFee = 0.0;
     }
 
+    $deliveryToRestaurant = $restaurantReceivesDeliveryFee ? $effectiveDeliveryFee : 0.0;
     if ($feeShareMode === 'full_total') {
         $commissionEur = 0.0;
         $baseRestaurant = $totalEur;
+    } elseif ($promoFundedBy === 'openfood' && $discountAmount > 0.0) {
+        $commissionEur = ($feeShareMode === 'commission')
+            ? round(($itemsSubtotalTTC * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
+            : 0.0;
+        $baseRestaurant = max(0.0, $itemsSubtotalTTC - $commissionEur) + $deliveryToRestaurant;
+    } elseif ($promoFundedBy === 'restaurant' && $discountAmount > 0.0) {
+        $commissionEur = ($feeShareMode === 'commission')
+            ? round(($itemsSubtotalTTC * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
+            : 0.0;
+        $baseRestaurant = max(0.0, $itemsSubtotalTTC - $commissionEur - $discountAmount) + $deliveryToRestaurant;
     } else {
         $commissionEur = ($feeShareMode === 'commission')
             ? round(($foodAmount * ($platformCommissionPercent / 100.0)) + $platformCommissionFixed, 2)
             : 0.0;
-        $baseRestaurant = $foodAmount - $commissionEur + ($restaurantReceivesDeliveryFee ? $effectiveDeliveryFee : 0.0);
+        $baseRestaurant = max(0.0, $foodAmount - $commissionEur) + $deliveryToRestaurant;
     }
 
-    $restaurantEur = max(0.0, min($totalEur, round($baseRestaurant - $restaurantStripeFee, 2)));
-    $restaurantCents = max(0, min($totalCents, (int) round($restaurantEur * 100)));
+    if ($promoFundedBy === 'openfood') {
+        $restaurantEur = max(0.0, round($baseRestaurant - $restaurantStripeFee, 2));
+        $restaurantCents = max(0, (int) round($restaurantEur * 100));
+    } else {
+        $restaurantEur = max(0.0, min($totalEur, round($baseRestaurant - $restaurantStripeFee, 2)));
+        $restaurantCents = max(0, min($totalCents, (int) round($restaurantEur * 100)));
+    }
 
     if ($isClickAndCollect || $restaurantReceivesDeliveryFee || $driverId === '') {
         $driverEur = 0.0;
@@ -513,12 +549,17 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
     }
     $driverCents = max(0, (int) round($driverEur * 100));
 
-    $platformGrossCents = max(0, $totalCents - $restaurantCents - $driverCents);
+    $platformGrossCents = $totalCents - $restaurantCents - $driverCents;
+    if ($promoFundedBy !== 'openfood') {
+        $platformGrossCents = max(0, $platformGrossCents);
+    }
     $platformGrossEur = round($platformGrossCents / 100.0, 2);
+    $requiresPlatformBalanceFunding = (($restaurantCents + $driverCents) > $totalCents);
 
     return [
         'totalEur' => $totalEur,
         'totalCents' => $totalCents,
+        'foodGrossAmountEur' => $itemsSubtotalTTC,
         'foodAmountEur' => $foodAmount,
         'foodAmountCents' => (int) round($foodAmount * 100),
         'restaurantEur' => round($restaurantCents / 100.0, 2),
@@ -533,6 +574,10 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
         'platformCommissionPercent' => $platformCommissionPercent,
         'stripeFeeMode' => $stripeFeeMode,
         'isClickAndCollect' => $isClickAndCollect,
+        'promoFundedBy' => $promoFundedBy,
+        'promoTarget' => $promoTarget,
+        'discountCents' => (int) round($discountAmount * 100),
+        'requiresPlatformBalanceFunding' => $requiresPlatformBalanceFunding,
     ];
 }
 

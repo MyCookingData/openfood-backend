@@ -71,6 +71,7 @@ function executeRestaurantTransfersBatch(
 
     $now = time();
     $restoCache = [];
+    $promoCache = [];
     $scannedDelivered = 0;
     $eligibleCount = 0;
     $transferredCount = 0;
@@ -128,7 +129,16 @@ function executeRestaurantTransfersBatch(
         }
         $restoFields = $restoId !== '' ? ($restoCache[$restoId] ?? []) : [];
 
-        $split = computeAuthoritativeOrderSplit($f, $restoFields);
+        $promoId = trim(fsStr($f, 'promoCodeId'));
+        if ($promoId !== '' && !isset($promoCache[$promoId])) {
+            $pDoc = firestoreGetDocument($firebaseProjectId, 'promo_codes', $promoId, $adminToken);
+            $promoCache[$promoId] = ($pDoc['httpCode'] === 200 && is_array($pDoc['data']['fields'] ?? null))
+                ? $pDoc['data']['fields']
+                : [];
+        }
+        $promoFields = $promoId !== '' ? ($promoCache[$promoId] ?? []) : [];
+
+        $split = computeAuthoritativeOrderSplit($f, $restoFields, $promoFields);
         if ($split['restaurantCents'] <= 0) {
             continue;
         }
@@ -242,9 +252,10 @@ function executeRestaurantTransfersBatch(
             'metadata[transferType]' => 'restaurant_j5',
             'metadata[foodAmountCents]' => (string) $split['foodAmountCents'],
             'metadata[commissionCents]' => (string) $split['commissionCents'],
+            'metadata[promoFundedBy]' => $split['promoFundedBy'],
             'metadata[triggeredBy]' => $triggeredBy,
         ];
-        if ($piInfo['chargeId'] !== '') {
+        if ($piInfo['chargeId'] !== '' && empty($split['requiresPlatformBalanceFunding'])) {
             $transferFields['source_transaction'] = $piInfo['chargeId'];
         }
 
