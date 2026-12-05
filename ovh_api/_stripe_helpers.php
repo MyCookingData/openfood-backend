@@ -340,7 +340,7 @@ function getFirebaseAdminAccessToken(array $serviceAccount): array {
     $header = base64UrlEncode(json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
     $claims = base64UrlEncode(json_encode([
         'iss' => $clientEmail,
-        'scope' => 'https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/cloud-platform',
+        'scope' => 'https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/firebase.messaging',
         'aud' => 'https://oauth2.googleapis.com/token',
         'iat' => $now,
         'exp' => $now + 3600,
@@ -609,5 +609,121 @@ function stripeGetPaymentIntentChargeInfo(string $paymentIntentId, string $strip
         'amountReceived' => (int) ($pi['amount_received'] ?? 0),
         'amountRefunded' => (int) ($latestCharge['amount_refunded'] ?? 0),
         'disputed' => !empty($latestCharge['disputed']),
+    ];
+}
+
+/**
+ * Extracts unique non-empty FCM registration tokens from a Firestore users/{uid} fields map.
+ */
+function extractFcmTokensFromUserFields(array $userFields): array {
+    $tokens = [];
+    $primary = trim(fsStr($userFields, 'fcmToken'));
+    if ($primary !== '') {
+        $tokens[$primary] = true;
+    }
+    if (isset($userFields['fcmTokens']) && is_array($userFields['fcmTokens'])) {
+        $decoded = fsDecodeValue($userFields['fcmTokens']);
+        if (is_array($decoded)) {
+            foreach ($decoded as $item) {
+                if (is_string($item)) {
+                    $clean = trim($item);
+                    if ($clean !== '') {
+                        $tokens[$clean] = true;
+                    }
+                }
+            }
+        }
+    }
+    return array_keys($tokens);
+}
+
+/**
+ * Sends a high-priority FCM HTTP v1 push notification to a single device token.
+ */
+function fcmSendPushMessage(
+    string $projectId,
+    string $accessToken,
+    string $fcmToken,
+    string $title,
+    string $body,
+    array $data = []
+): array {
+    $cleanToken = trim($fcmToken);
+    if ($cleanToken === '') {
+        return ['ok' => false, 'httpCode' => 400, 'error' => 'Token FCM vide.'];
+    }
+
+    $stringData = [];
+    foreach ($data as $k => $v) {
+        $key = trim((string) $k);
+        if ($key === '') continue;
+        $stringData[$key] = (string) $v;
+    }
+    if (!isset($stringData['click_action'])) {
+        $stringData['click_action'] = 'FLUTTER_NOTIFICATION_CLICK';
+    }
+
+    $payload = [
+        'message' => [
+            'token' => $cleanToken,
+            'notification' => [
+                'title' => $title,
+                'body' => $body,
+            ],
+            'data' => empty($stringData) ? new stdClass() : $stringData,
+            'android' => [
+                'priority' => 'HIGH',
+                'notification' => [
+                    'channel_id' => 'openfood_channel',
+                    'sound' => 'default',
+                    'click_action' => 'FLUTTER_NOTIFICATION_CLICK',
+                ],
+            ],
+            'apns' => [
+                'headers' => [
+                    'apns-priority' => '10',
+                    'apns-push-type' => 'alert',
+                ],
+                'payload' => [
+                    'aps' => [
+                        'alert' => [
+                            'title' => $title,
+                            'body' => $body,
+                        ],
+                        'sound' => 'default',
+                        'badge' => 1,
+                        'content-available' => 1,
+                    ],
+                ],
+            ],
+        ],
+    ];
+
+    $url = 'https://fcm.googleapis.com/v1/projects/' . rawurlencode($projectId) . '/messages:send';
+    $headers = [
+        'Authorization: Bearer ' . $accessToken,
+        'Content-Type: application/json',
+    ];
+    $resp = httpRequest(
+        'POST',
+        $url,
+        $headers,
+        json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        12
+    );
+
+    if ($resp['error'] !== null || $resp['httpCode'] < 200 || $resp['httpCode'] >= 300) {
+        $errMsg = $resp['data']['error']['message'] ?? ($resp['error'] ?? ('HTTP ' . $resp['httpCode']));
+        return [
+            'ok' => false,
+            'httpCode' => (int) ($resp['httpCode'] ?? 0),
+            'error' => (string) $errMsg,
+        ];
+    }
+
+    return [
+        'ok' => true,
+        'httpCode' => (int) $resp['httpCode'],
+        'messageName' => (string) ($resp['data']['name'] ?? ''),
     ];
 }

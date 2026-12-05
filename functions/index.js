@@ -378,17 +378,17 @@ exports.onOrderUpdate = functions.firestore.document("orders/{orderId}").onUpdat
         let body = "";
         
         if (status === 1) {
-            title = "Commande validée ✅";
+            title = "Commande acceptée 👨‍🍳";
             body = `${restaurantName} a accepté votre commande. Elle est en cours de préparation.`;
         } else if (status === 2) {
-            title = "Commande prête 🛍️";
-            body = `Votre commande chez ${restaurantName} est prête et attend d'être récupérée par un livreur.`;
+            title = "Commande prête ! 🛵";
+            body = `Votre commande chez ${restaurantName} est prête !`;
         } else if (status === 3) {
-            title = "Livreur en route 🛵";
-            body = "Un livreur a pris en charge votre commande, il arrive bientôt !";
+            title = "Commande livrée ! 🎉";
+            body = `Votre commande chez ${restaurantName} a été livrée. Bon appétit !`;
         } else if (status === 4) {
             title = "Commande annulée ❌";
-            body = `Malheureusement, ${restaurantName} a dû refuser ou annuler votre commande.`;
+            body = `Malheureusement, votre commande chez ${restaurantName} a été annulée.`;
         }
         
         if (title && body) {
