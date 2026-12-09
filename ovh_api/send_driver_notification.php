@@ -1,7 +1,8 @@
 <?php
 /**
  * OpenFood - Notifications Push Admin vers les Livreurs (FCM HTTP v1).
- * Permet de demander une mise à jour de l'application, notifier une déconnexion ou envoyer un message.
+ * Permet de demander une mise à jour de l'application, notifier une déconnexion,
+ * réaffecter une livraison (avant/après récupération) ou envoyer un message.
  */
 
 require_once __DIR__ . '/_stripe_config.php';
@@ -10,13 +11,20 @@ require_once __DIR__ . '/_stripe_helpers.php';
 sendCorsAndJsonHeaders();
 handlePreflight();
 
-$ALLOWED_TYPES = ['app_update', 'force_offline', 'custom_message'];
+$ALLOWED_TYPES = [
+    'app_update',
+    'force_offline',
+    'custom_message',
+    'delivery_reassigned_away',
+    'delivery_assigned',
+    'delivery_available',
+];
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Driver Admin Push API (FCM v1)',
-        'version' => '1.0',
+        'version' => '1.1',
         'types' => $ALLOWED_TYPES,
     ]);
 }
@@ -43,12 +51,19 @@ $driverId = trim((string) ($input['driverId'] ?? ''));
 $sendToAll = !empty($input['sendToAll']) && $input['sendToAll'] !== 'false';
 $customMessage = trim((string) ($input['message'] ?? ''));
 $latestVersion = trim((string) ($input['latestVersion'] ?? ''));
+$orderId = trim((string) ($input['orderId'] ?? ''));
+$afterPickup = !empty($input['afterPickup']) && $input['afterPickup'] !== 'false';
+$onlyOnline = !empty($input['onlyOnline']) && $input['onlyOnline'] !== 'false';
+$excludeDriverId = trim((string) ($input['excludeDriverId'] ?? ''));
 
 if (!in_array($type, $ALLOWED_TYPES, true)) {
     sendJsonResponse(400, ['success' => false, 'error' => 'Type de notification livreur invalide.']);
 }
 if (!$sendToAll && !preg_match('/^[A-Za-z0-9_-]{4,128}$/', $driverId)) {
     sendJsonResponse(400, ['success' => false, 'error' => 'Identifiant livreur invalide.']);
+}
+if ($orderId !== '' && !preg_match('/^[A-Za-z0-9_-]{4,128}$/', $orderId)) {
+    sendJsonResponse(400, ['success' => false, 'error' => 'Identifiant de commande invalide.']);
 }
 if ($type === 'custom_message' && $customMessage === '') {
     sendJsonResponse(400, ['success' => false, 'error' => 'Veuillez fournir un message à envoyer.']);
@@ -92,6 +107,14 @@ if ($sendToAll) {
     }
     foreach ($queryResp['data'] as $row) {
         if (!is_array($row['document']['fields'] ?? null)) continue;
+        $docName = (string) ($row['document']['name'] ?? '');
+        $docId = $docName !== '' ? basename($docName) : '';
+        if ($excludeDriverId !== '' && $docId === $excludeDriverId) {
+            continue;
+        }
+        if ($onlyOnline && empty($row['document']['fields']['isOnline']['booleanValue'])) {
+            continue;
+        }
         $driverCount++;
         foreach (extractFcmTokensFromUserFields($row['document']['fields']) as $tok) {
             $driverTokens[$tok] = true;
@@ -137,6 +160,39 @@ if ($type === 'app_update') {
     $body = $customMessage;
     $dataPayload = [
         'eventType' => 'admin_message',
+    ];
+} elseif ($type === 'delivery_reassigned_away') {
+    $title = $afterPickup
+        ? '⚠️ Livraison retirée (réaffectation)'
+        : 'Livraison réaffectée 🔄';
+    $body = $customMessage !== ''
+        ? $customMessage
+        : ($afterPickup
+            ? "Votre livraison a été réaffectée par l'administration après prise en charge. Merci de contacter OpenFood immédiatement."
+            : "Cette course a été réaffectée à un autre livreur par l'administration OpenFood.");
+    $dataPayload = [
+        'eventType' => 'delivery_reassigned_away',
+        'orderId' => $orderId,
+        'afterPickup' => $afterPickup ? 'true' : 'false',
+    ];
+} elseif ($type === 'delivery_assigned') {
+    $title = 'Nouvelle livraison assignée 🛵';
+    $body = $customMessage !== ''
+        ? $customMessage
+        : "Une course vient de vous être assignée par l'administration OpenFood.";
+    $dataPayload = [
+        'eventType' => 'delivery_assigned',
+        'orderId' => $orderId,
+        'afterPickup' => $afterPickup ? 'true' : 'false',
+    ];
+} elseif ($type === 'delivery_available') {
+    $title = 'Course à reprendre disponible 🛵';
+    $body = $customMessage !== ''
+        ? $customMessage
+        : "Une commande prête vient d'être remise en libre-service. Ouvrez l'app pour l'accepter.";
+    $dataPayload = [
+        'eventType' => 'delivery_available',
+        'orderId' => $orderId,
     ];
 }
 
