@@ -126,6 +126,11 @@ service cloud.firestore {
       allow read: if true;
       allow write: if isAdmin();
     }
+
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
     
     match /carousels/{carouselId} {
       allow read: if true;
