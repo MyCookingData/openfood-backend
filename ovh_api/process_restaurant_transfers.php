@@ -7,8 +7,218 @@
 if (!defined('OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS')) {
     define('OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS', 5);
 }
+if (!defined('OPENFOOD_TRANSFERS_REPORT_EMAIL')) {
+    define('OPENFOOD_TRANSFERS_REPORT_EMAIL', 'martot.evans@gmail.com');
+}
 
 require_once __DIR__ . '/_stripe_helpers.php';
+
+function formatTransfersShortOrderId(string $orderId): string {
+    $cleanAlnum = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $orderId));
+    if (strlen($cleanAlnum) >= 8) {
+        return substr($cleanAlnum, 0, 8);
+    }
+    return strtoupper($orderId);
+}
+
+function sendRestaurantTransfersReportEmail(
+    string $recipientEmail,
+    array $batchResult,
+    array $meta = []
+): bool {
+    $cleanEmail = trim(str_replace(["\r", "\n"], '', $recipientEmail));
+    if ($cleanEmail === '' || !filter_var($cleanEmail, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+
+    $payload = is_array($batchResult['payload'] ?? null) ? $batchResult['payload'] : [];
+    $success = !empty($payload['success']);
+    $delayDays = (int) ($payload['delayDays'] ?? OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS);
+    $scanned = (int) ($payload['scannedDelivered'] ?? 0);
+    $eligible = (int) ($payload['eligibleCount'] ?? 0);
+    $transferred = (int) ($payload['transferredCount'] ?? 0);
+    $notDue = (int) ($payload['skippedNotDueCount'] ?? 0);
+    $legacy = (int) ($payload['skippedLegacyCount'] ?? 0);
+    $noAccount = (int) ($payload['skippedNoAccountCount'] ?? 0);
+    $onHold = (int) ($payload['skippedHoldCount'] ?? 0);
+    $blocked = (int) ($payload['blockedCount'] ?? 0);
+    $failed = (int) ($payload['failedCount'] ?? 0);
+    $totalEur = number_format((float) ($payload['totalTransferredEur'] ?? 0.0), 2, ',', ' ');
+    $results = is_array($payload['results'] ?? null) ? $payload['results'] : [];
+    $fatalError = trim((string) ($payload['error'] ?? ''));
+
+    try {
+        $tz = new DateTimeZone('America/Martinique');
+    } catch (Throwable $e) {
+        $tz = new DateTimeZone('UTC');
+    }
+    $nowDt = new DateTimeImmutable('now', $tz);
+    $dateTitle = $nowDt->format('d/m/Y');
+    $dateTimeFull = $nowDt->format('d/m/Y à H:i:s');
+
+    $hasAlert = (!$success || $failed > 0 || $fatalError !== '');
+    $subjectPrefix = $hasAlert ? '[ALERTE] ' : '';
+    $subject = "{$subjectPrefix}OpenFood — Récapitulatif virements Stripe J+{$delayDays} ({$dateTitle}) : {$transferred} viré(s), {$totalEur} €";
+
+    $statusLabels = [
+        'transferred' => ['Virement effectué', '#166534', '#DCFCE7'],
+        'not_due_yet' => ['En attente (< J+5)', '#475569', '#F1F5F9'],
+        'on_hold' => ['Gelé (litige)', '#9A3412', '#FFEDD5'],
+        'pending_account' => ['Compte Stripe manquant', '#991B1B', '#FEE2E2'],
+        'failed' => ['Échec virement Stripe', '#991B1B', '#FEE2E2'],
+        'blocked_refund_or_dispute' => ['Bloqué (remboursement/litige)', '#991B1B', '#FEE2E2'],
+        'payment_not_succeeded' => ['Paiement non capturé', '#92400E', '#FEF3C7'],
+        'legacy_destination_charge' => ['Ancien paiement direct (déjà réglé)', '#475569', '#F1F5F9'],
+        'eligible_preview' => ['Éligible (aperçu)', '#0369A1', '#E0F2FE'],
+    ];
+
+    $rowsHtml = '';
+    if (empty($results)) {
+        $rowsHtml = '<tr><td colspan="5" style="padding:16px;text-align:center;color:#64748B;font-size:13px;border-bottom:1px solid #E2E8F0;">Aucune opération de virement J+5 à traiter lors de ce passage.</td></tr>';
+    } else {
+        foreach ($results as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $orderId = (string) ($entry['orderId'] ?? '');
+            $shortId = htmlspecialchars(formatTransfersShortOrderId($orderId), ENT_QUOTES, 'UTF-8');
+            $restoName = htmlspecialchars((string) ($entry['restaurantName'] ?? ($entry['restaurantId'] ?? '—')), ENT_QUOTES, 'UTF-8');
+            $stKey = (string) ($entry['status'] ?? '');
+            $stMeta = $statusLabels[$stKey] ?? [($stKey !== '' ? $stKey : 'Inconnu'), '#334155', '#F1F5F9'];
+            $stText = htmlspecialchars($stMeta[0], ENT_QUOTES, 'UTF-8');
+            $stColor = $stMeta[1];
+            $stBg = $stMeta[2];
+
+            $amtVal = isset($entry['amountEur']) ? (number_format((float) $entry['amountEur'], 2, ',', ' ') . ' €') : '—';
+            $amtSafe = htmlspecialchars($amtVal, ENT_QUOTES, 'UTF-8');
+
+            $detailParts = [];
+            if (!empty($entry['transferId'])) {
+                $detailParts[] = 'Transfer: ' . (string) $entry['transferId'];
+            }
+            if (!empty($entry['destination'])) {
+                $detailParts[] = 'Compte: ' . (string) $entry['destination'];
+            }
+            if (!empty($entry['eligibleAt'])) {
+                try {
+                    $elDt = (new DateTimeImmutable((string) $entry['eligibleAt']))->setTimezone($tz);
+                    $detailParts[] = 'Éligible le ' . $elDt->format('d/m/Y à H:i');
+                } catch (Throwable $e) {
+                    $detailParts[] = 'Éligible le ' . (string) $entry['eligibleAt'];
+                }
+            }
+            if (!empty($entry['reason'])) {
+                $detailParts[] = 'Motif: ' . (string) $entry['reason'];
+            }
+            if (!empty($entry['stripeStatus'])) {
+                $detailParts[] = 'Statut Stripe: ' . (string) $entry['stripeStatus'];
+            }
+            if (!empty($entry['error'])) {
+                $detailParts[] = 'Erreur: ' . (string) $entry['error'];
+            }
+            $detailSafe = htmlspecialchars(!empty($detailParts) ? implode(' • ', $detailParts) : '—', ENT_QUOTES, 'UTF-8');
+
+            $rowsHtml .= '<tr>'
+                . '<td style="padding:10px 8px;border-bottom:1px solid #E2E8F0;font-size:12.5px;font-weight:700;color:#0F172A;">#' . $shortId . '</td>'
+                . '<td style="padding:10px 8px;border-bottom:1px solid #E2E8F0;font-size:12.5px;color:#334155;">' . $restoName . '</td>'
+                . '<td style="padding:10px 8px;border-bottom:1px solid #E2E8F0;font-size:12px;"><span style="display:inline-block;padding:3px 8px;border-radius:999px;background-color:' . $stBg . ';color:' . $stColor . ';font-weight:700;">' . $stText . '</span></td>'
+                . '<td style="padding:10px 8px;border-bottom:1px solid #E2E8F0;font-size:12.5px;font-weight:700;color:#0F172A;text-align:right;white-space:nowrap;">' . $amtSafe . '</td>'
+                . '<td style="padding:10px 8px;border-bottom:1px solid #E2E8F0;font-size:11.5px;color:#475569;">' . $detailSafe . '</td>'
+                . '</tr>';
+        }
+    }
+
+    $fatalBannerHtml = '';
+    if ($fatalError !== '') {
+        $fatalBannerHtml = '<div style="margin:0 0 16px;padding:12px 14px;border-radius:10px;background-color:#FEE2E2;border:1px solid #FCA5A5;color:#991B1B;font-size:13px;">'
+            . '<strong>Erreur générale :</strong> ' . htmlspecialchars($fatalError, ENT_QUOTES, 'UTF-8')
+            . '</div>';
+    }
+
+    $triggeredBy = htmlspecialchars((string) ($meta['triggeredBy'] ?? 'ovh_cron'), ENT_QUOTES, 'UTF-8');
+    $phpSapi = htmlspecialchars((string) ($meta['phpSapi'] ?? PHP_SAPI), ENT_QUOTES, 'UTF-8');
+    $phpVer = htmlspecialchars(PHP_VERSION, ENT_QUOTES, 'UTF-8');
+    $totalSafe = htmlspecialchars($totalEur, ENT_QUOTES, 'UTF-8');
+    $headerBg = $hasAlert ? '#B45309' : '#1E8B3A';
+
+    $htmlBody = <<<HTML
+<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="UTF-8"><title>Récapitulatif virements J+{$delayDays}</title></head>
+<body style="margin:0;padding:0;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
+  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color:#F1F5F9;padding:28px 12px;">
+    <tr>
+      <td align="center">
+        <table width="680" border="0" cellspacing="0" cellpadding="0" style="max-width:680px;width:100%;background-color:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E2E8F0;">
+          <tr>
+            <td style="background-color:{$headerBg};padding:22px 24px;">
+              <div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:#DCFCE7;font-weight:700;">OpenFood — Exécution automatique Stripe Connect</div>
+              <h1 style="margin:6px 0 0;font-size:20px;color:#FFFFFF;font-weight:800;">Récapitulatif des règlements J+{$delayDays}</h1>
+              <div style="margin-top:4px;font-size:13px;color:#F0FDF4;">Exécuté le {$dateTimeFull} (heure Martinique)</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:22px 24px;">
+              {$fatalBannerHtml}
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-bottom:18px;border-collapse:collapse;">
+                <tr>
+                  <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:13px;">
+                    <strong>Virements effectués :</strong> {$transferred} ({$totalSafe} €)
+                  </td>
+                  <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:13px;">
+                    <strong>Éligibles J+{$delayDays} :</strong> {$eligible} / {$scanned} livrées
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:12.5px;color:#475569;">
+                    En attente &lt; J+{$delayDays} : {$notDue} • Gelées : {$onHold}
+                  </td>
+                  <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:12.5px;color:#475569;">
+                    Compte manquant : {$noAccount} • Bloquées : {$blocked} • Anciens : {$legacy} • <strong style="color:#991B1B;">Échecs : {$failed}</strong>
+                  </td>
+                </tr>
+              </table>
+
+              <h2 style="margin:0 0 10px;font-size:15px;color:#0F172A;">Détail des opérations</h2>
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border:1px solid #E2E8F0;">
+                <thead>
+                  <tr style="background-color:#F8FAFC;">
+                    <th align="left" style="padding:9px 8px;font-size:11.5px;color:#475569;border-bottom:1px solid #E2E8F0;">Commande</th>
+                    <th align="left" style="padding:9px 8px;font-size:11.5px;color:#475569;border-bottom:1px solid #E2E8F0;">Restaurant</th>
+                    <th align="left" style="padding:9px 8px;font-size:11.5px;color:#475569;border-bottom:1px solid #E2E8F0;">Statut</th>
+                    <th align="right" style="padding:9px 8px;font-size:11.5px;color:#475569;border-bottom:1px solid #E2E8F0;">Montant</th>
+                    <th align="left" style="padding:9px 8px;font-size:11.5px;color:#475569;border-bottom:1px solid #E2E8F0;">Détails</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {$rowsHtml}
+                </tbody>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:14px 24px;font-size:11.5px;color:#64748B;text-align:center;">
+              Déclencheur : {$triggeredBy} • PHP {$phpVer} ({$phpSapi}) • Portail Admin : https://openfood.fr/admin/
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+HTML;
+
+    $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+    $headers = implode("\r\n", [
+        'MIME-Version: 1.0',
+        'Content-Type: text/html; charset=UTF-8',
+        'From: OpenFood <noreply@openfood.fr>',
+        'Reply-To: contact@openfood.fr',
+    ]);
+
+    return (bool) @mail($cleanEmail, $encodedSubject, $htmlBody, $headers, '-f noreply@openfood.fr');
+}
 
 function executeRestaurantTransfersBatch(
     string $stripeSecretKey,
@@ -21,11 +231,21 @@ function executeRestaurantTransfersBatch(
     $bypassDelay = !empty($options['bypassDelay']);
     $triggeredBy = trim((string) ($options['triggeredBy'] ?? 'cron'));
     $phpSapi = trim((string) ($options['phpSapi'] ?? PHP_SAPI));
+    $sendReportEmail = !empty($options['sendReportEmail']);
+    $reportEmail = trim((string) ($options['reportEmail'] ?? OPENFOOD_TRANSFERS_REPORT_EMAIL));
     $delaySeconds = OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS * 86400;
 
     $adminTokenResp = getFirebaseAdminAccessToken($firebaseServiceAccount);
     if (!$adminTokenResp['ok']) {
-        return ['httpCode' => 500, 'payload' => ['success' => false, 'error' => $adminTokenResp['error']]];
+        $errRes = ['httpCode' => 500, 'payload' => ['success' => false, 'error' => $adminTokenResp['error']]];
+        if ($sendReportEmail && $reportEmail !== '') {
+            $errRes['payload']['reportEmailSent'] = sendRestaurantTransfersReportEmail(
+                $reportEmail,
+                $errRes,
+                ['triggeredBy' => $triggeredBy, 'phpSapi' => $phpSapi]
+            );
+        }
+        return $errRes;
     }
     $adminToken = (string) $adminTokenResp['accessToken'];
 
@@ -100,8 +320,10 @@ function executeRestaurantTransfersBatch(
 
         if (fsBool($f, 'payoutHold')) {
             $skippedHoldCount++;
+            $holdRestoName = trim(fsStr($f, 'restaurantName')) ?: trim(fsStr($f, 'restaurantId'));
             $results[] = [
                 'orderId' => $orderId,
+                'restaurantName' => $holdRestoName,
                 'status' => 'on_hold',
                 'reason' => trim(fsStr($f, 'payoutHoldReason')),
             ];
@@ -129,6 +351,10 @@ function executeRestaurantTransfersBatch(
                 : [];
         }
         $restoFields = $restoId !== '' ? ($restoCache[$restoId] ?? []) : [];
+        $restoName = trim(fsStr($restoFields, 'name'));
+        if ($restoName === '') {
+            $restoName = trim(fsStr($f, 'restaurantName')) ?: $restoId;
+        }
 
         $promoId = trim(fsStr($f, 'promoCodeId'));
         if ($promoId !== '' && !isset($promoCache[$promoId])) {
@@ -148,6 +374,7 @@ function executeRestaurantTransfersBatch(
             $skippedNotDueCount++;
             $results[] = [
                 'orderId' => $orderId,
+                'restaurantName' => $restoName,
                 'status' => 'not_due_yet',
                 'amountEur' => $split['restaurantEur'],
                 'eligibleAt' => gmdate('Y-m-d\TH:i:s\Z', $eligibleAtTs),
@@ -175,6 +402,7 @@ function executeRestaurantTransfersBatch(
             }
             $results[] = [
                 'orderId' => $orderId,
+                'restaurantName' => $restoName,
                 'status' => 'pending_account',
                 'amountEur' => $split['restaurantEur'],
             ];
@@ -184,9 +412,10 @@ function executeRestaurantTransfersBatch(
         if ($previewOnly) {
             $results[] = [
                 'orderId' => $orderId,
-                'status' => 'eligible_preview',
                 'restaurantId' => $restoId,
+                'restaurantName' => $restoName,
                 'destination' => $restoStripeId,
+                'status' => 'eligible_preview',
                 'amountEur' => $split['restaurantEur'],
                 'foodAmountEur' => $split['foodAmountEur'],
                 'eligibleAt' => gmdate('Y-m-d\TH:i:s\Z', $eligibleAtTs),
@@ -197,7 +426,13 @@ function executeRestaurantTransfersBatch(
         $piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
         if (!$piInfo['ok']) {
             $failedCount++;
-            $results[] = ['orderId' => $orderId, 'status' => 'failed', 'error' => $piInfo['error']];
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'amountEur' => $split['restaurantEur'],
+                'status' => 'failed',
+                'error' => $piInfo['error'],
+            ];
             continue;
         }
 
@@ -215,13 +450,23 @@ function executeRestaurantTransfersBatch(
                 ],
                 ['restaurantPaid', 'restaurantTransferStatus']
             );
-            $results[] = ['orderId' => $orderId, 'status' => 'legacy_destination_charge'];
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'status' => 'legacy_destination_charge',
+            ];
             continue;
         }
 
         if ($piInfo['status'] !== 'succeeded') {
             $blockedCount++;
-            $results[] = ['orderId' => $orderId, 'status' => 'payment_not_succeeded', 'stripeStatus' => $piInfo['status']];
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'amountEur' => $split['restaurantEur'],
+                'status' => 'payment_not_succeeded',
+                'stripeStatus' => $piInfo['status'],
+            ];
             continue;
         }
 
@@ -235,7 +480,12 @@ function executeRestaurantTransfersBatch(
                 ['restaurantTransferStatus' => ['stringValue' => 'blocked_refund_or_dispute']],
                 ['restaurantTransferStatus']
             );
-            $results[] = ['orderId' => $orderId, 'status' => 'blocked_refund_or_dispute'];
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'amountEur' => $split['restaurantEur'],
+                'status' => 'blocked_refund_or_dispute',
+            ];
             continue;
         }
 
@@ -304,7 +554,13 @@ function executeRestaurantTransfersBatch(
                 ],
                 ['restaurantAmount', 'restaurantTransferStatus', 'restaurantTransferError', 'restaurantTransferLastAttemptAt']
             );
-            $results[] = ['orderId' => $orderId, 'status' => 'failed', 'error' => $errMsg];
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'amountEur' => $split['restaurantEur'],
+                'status' => 'failed',
+                'error' => $errMsg,
+            ];
             continue;
         }
 
@@ -345,11 +601,39 @@ function executeRestaurantTransfersBatch(
         $totalTransferredCents += $split['restaurantCents'];
         $results[] = [
             'orderId' => $orderId,
+            'restaurantName' => $restoName,
             'status' => 'transferred',
             'transferId' => $transferId,
             'destination' => $restoStripeId,
             'amountEur' => $split['restaurantEur'],
         ];
+    }
+
+    $payload = [
+        'success' => true,
+        'previewOnly' => $previewOnly,
+        'delayDays' => OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS,
+        'scannedDelivered' => $scannedDelivered,
+        'eligibleCount' => $eligibleCount,
+        'transferredCount' => $transferredCount,
+        'skippedNotDueCount' => $skippedNotDueCount,
+        'skippedLegacyCount' => $skippedLegacyCount,
+        'skippedNoAccountCount' => $skippedNoAccountCount,
+        'skippedHoldCount' => $skippedHoldCount,
+        'blockedCount' => $blockedCount,
+        'failedCount' => $failedCount,
+        'totalTransferredEur' => round($totalTransferredCents / 100.0, 2),
+        'results' => $results,
+    ];
+
+    $reportEmailSent = null;
+    if ($sendReportEmail && !$previewOnly && $reportEmail !== '') {
+        $reportEmailSent = sendRestaurantTransfersReportEmail(
+            $reportEmail,
+            ['httpCode' => 200, 'payload' => $payload],
+            ['triggeredBy' => $triggeredBy, 'phpSapi' => $phpSapi]
+        );
+        $payload['reportEmailSent'] = $reportEmailSent;
     }
 
     if (!$previewOnly && $singleOrderId === '') {
@@ -361,54 +645,49 @@ function executeRestaurantTransfersBatch(
             }
         }
         $runAtIso = gmdate('Y-m-d\TH:i:s\Z');
+        $cronPatch = [
+            'lastRunAt' => ['timestampValue' => $runAtIso],
+            'triggeredBy' => ['stringValue' => $triggeredBy],
+            'phpSapi' => ['stringValue' => $phpSapi],
+            'phpVersion' => ['stringValue' => PHP_VERSION],
+            'scannedDelivered' => ['integerValue' => (string) $scannedDelivered],
+            'eligibleCount' => ['integerValue' => (string) $eligibleCount],
+            'transferredCount' => ['integerValue' => (string) $transferredCount],
+            'failedCount' => ['integerValue' => (string) $failedCount],
+            'lastError' => ['stringValue' => mb_substr($firstError, 0, 500)],
+        ];
+        $cronMask = [
+            'lastRunAt',
+            'triggeredBy',
+            'phpSapi',
+            'phpVersion',
+            'scannedDelivered',
+            'eligibleCount',
+            'transferredCount',
+            'failedCount',
+            'lastError',
+        ];
+        if ($reportEmailSent !== null) {
+            $cronPatch['reportEmailSent'] = ['booleanValue' => (bool) $reportEmailSent];
+            $cronMask[] = 'reportEmailSent';
+            if ($reportEmailSent) {
+                $cronPatch['reportEmailSentAt'] = ['timestampValue' => $runAtIso];
+                $cronMask[] = 'reportEmailSentAt';
+            }
+        }
         firestorePatchFields(
             $firebaseProjectId,
             'settings',
             'cron_restaurant_transfers',
             $adminToken,
-            [
-                'lastRunAt' => ['timestampValue' => $runAtIso],
-                'triggeredBy' => ['stringValue' => $triggeredBy],
-                'phpSapi' => ['stringValue' => $phpSapi],
-                'phpVersion' => ['stringValue' => PHP_VERSION],
-                'scannedDelivered' => ['integerValue' => (string) $scannedDelivered],
-                'eligibleCount' => ['integerValue' => (string) $eligibleCount],
-                'transferredCount' => ['integerValue' => (string) $transferredCount],
-                'failedCount' => ['integerValue' => (string) $failedCount],
-                'lastError' => ['stringValue' => mb_substr($firstError, 0, 500)],
-            ],
-            [
-                'lastRunAt',
-                'triggeredBy',
-                'phpSapi',
-                'phpVersion',
-                'scannedDelivered',
-                'eligibleCount',
-                'transferredCount',
-                'failedCount',
-                'lastError',
-            ]
+            $cronPatch,
+            $cronMask
         );
     }
 
     return [
         'httpCode' => 200,
-        'payload' => [
-            'success' => true,
-            'previewOnly' => $previewOnly,
-            'delayDays' => OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS,
-            'scannedDelivered' => $scannedDelivered,
-            'eligibleCount' => $eligibleCount,
-            'transferredCount' => $transferredCount,
-            'skippedNotDueCount' => $skippedNotDueCount,
-            'skippedLegacyCount' => $skippedLegacyCount,
-            'skippedNoAccountCount' => $skippedNoAccountCount,
-            'skippedHoldCount' => $skippedHoldCount,
-            'blockedCount' => $blockedCount,
-            'failedCount' => $failedCount,
-            'totalTransferredEur' => round($totalTransferredCents / 100.0, 2),
-            'results' => $results,
-        ],
+        'payload' => $payload,
     ];
 }
 
@@ -423,9 +702,10 @@ if (basename(__FILE__) === basename($_SERVER['SCRIPT_FILENAME'] ?? '')) {
         sendJsonResponse(200, [
             'status' => 'online',
             'service' => 'OpenFood Restaurant J+5 Transfer API',
-            'version' => '1.1',
+            'version' => '1.2',
             'delayDays' => OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS,
             'connectMode' => 'separate_charges_and_transfers',
+            'dailyEmailReport' => true,
         ]);
     }
 

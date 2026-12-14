@@ -34,6 +34,8 @@ $res = executeRestaurantTransfersBatch(
     [
         'triggeredBy' => 'ovh_cron',
         'phpSapi' => PHP_SAPI,
+        'sendReportEmail' => true,
+        'reportEmail' => OPENFOOD_TRANSFERS_REPORT_EMAIL,
     ]
 );
 
