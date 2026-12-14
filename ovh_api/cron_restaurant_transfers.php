@@ -4,7 +4,9 @@
  * Planifier dans OVH Mutualise (toutes les heures ou 1x/jour) : www/api/cron_restaurant_transfers.php
  */
 
-if (PHP_SAPI !== 'cli') {
+$isCli = (PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg');
+$isOvhCronCgi = (PHP_SAPI === 'cgi-fcgi' && empty($_SERVER['REQUEST_METHOD']) && empty($_SERVER['REMOTE_ADDR']));
+if (!$isCli && !$isOvhCronCgi) {
     http_response_code(403);
     echo 'Forbidden';
     exit;
@@ -29,7 +31,10 @@ $res = executeRestaurantTransfersBatch(
     $stripeSecretKey,
     $firebaseProjectId,
     $firebaseServiceAccount,
-    ['triggeredBy' => 'ovh_cron']
+    [
+        'triggeredBy' => 'ovh_cron',
+        'phpSapi' => PHP_SAPI,
+    ]
 );
 
 echo '[' . gmdate('c') . '] ' . json_encode($res['payload'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;

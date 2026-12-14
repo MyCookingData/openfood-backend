@@ -20,6 +20,7 @@ function executeRestaurantTransfersBatch(
     $singleOrderId = isset($options['orderId']) ? trim((string) $options['orderId']) : '';
     $bypassDelay = !empty($options['bypassDelay']);
     $triggeredBy = trim((string) ($options['triggeredBy'] ?? 'cron'));
+    $phpSapi = trim((string) ($options['phpSapi'] ?? PHP_SAPI));
     $delaySeconds = OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS * 86400;
 
     $adminTokenResp = getFirebaseAdminAccessToken($firebaseServiceAccount);
@@ -50,7 +51,7 @@ function executeRestaurantTransfersBatch(
                         'value' => ['integerValue' => '3'],
                     ],
                 ],
-                'limit' => 500,
+                'limit' => 1000,
             ],
             $adminToken
         );
@@ -255,20 +256,40 @@ function executeRestaurantTransfersBatch(
             'metadata[promoFundedBy]' => $split['promoFundedBy'],
             'metadata[triggeredBy]' => $triggeredBy,
         ];
-        if ($piInfo['chargeId'] !== '' && empty($split['requiresPlatformBalanceFunding'])) {
+        $useSourceTx = ($piInfo['chargeId'] !== '' && empty($split['requiresPlatformBalanceFunding']));
+        if ($useSourceTx) {
             $transferFields['source_transaction'] = $piInfo['chargeId'];
         }
+        $idempotencySuffix = $useSourceTx ? '_src' : '_bal';
+        $idempotencyKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . $idempotencySuffix;
 
         $stripeResp = stripePost(
             'https://api.stripe.com/v1/transfers',
             $stripeSecretKey,
             $transferFields,
-            ['Idempotency-Key: order_restaurant_transfer_' . $orderId]
+            ['Idempotency-Key: ' . $idempotencyKey]
         );
 
         $respData = $stripeResp['data'] ?? [];
+        if ($useSourceTx && ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id']))) {
+            $firstErrMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ''));
+            $isDestOrCapabilityErr = (stripos($firstErrMsg, 'destination') !== false || stripos($firstErrMsg, 'capabilities') !== false || stripos($firstErrMsg, 'capability') !== false);
+            if (!$isDestOrCapabilityErr) {
+                unset($transferFields['source_transaction']);
+                $fallbackKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . '_bal';
+                $stripeResp = stripePost(
+                    'https://api.stripe.com/v1/transfers',
+                    $stripeSecretKey,
+                    $transferFields,
+                    ['Idempotency-Key: ' . $fallbackKey]
+                );
+                $respData = $stripeResp['data'] ?? [];
+            }
+        }
+
         if ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id'])) {
             $failedCount++;
+            $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
             $errMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ('HTTP ' . $stripeResp['httpCode'])));
             firestorePatchFields(
                 $firebaseProjectId,
@@ -278,8 +299,10 @@ function executeRestaurantTransfersBatch(
                 [
                     'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
                     'restaurantTransferStatus' => ['stringValue' => 'failed'],
+                    'restaurantTransferError' => ['stringValue' => mb_substr($errMsg, 0, 500)],
+                    'restaurantTransferLastAttemptAt' => ['timestampValue' => $attemptIso],
                 ],
-                ['restaurantAmount', 'restaurantTransferStatus']
+                ['restaurantAmount', 'restaurantTransferStatus', 'restaurantTransferError', 'restaurantTransferLastAttemptAt']
             );
             $results[] = ['orderId' => $orderId, 'status' => 'failed', 'error' => $errMsg];
             continue;
@@ -300,6 +323,8 @@ function executeRestaurantTransfersBatch(
                 'feeShareMode' => ['stringValue' => $split['feeShareMode']],
                 'restaurantStripeTransferId' => ['stringValue' => $transferId],
                 'restaurantTransferStatus' => ['stringValue' => 'transferred'],
+                'restaurantTransferError' => ['stringValue' => ''],
+                'restaurantTransferLastAttemptAt' => ['timestampValue' => $paidAtIso],
                 'stripeConnectMode' => ['stringValue' => 'separate_charges_and_transfers'],
             ],
             [
@@ -310,6 +335,8 @@ function executeRestaurantTransfersBatch(
                 'feeShareMode',
                 'restaurantStripeTransferId',
                 'restaurantTransferStatus',
+                'restaurantTransferError',
+                'restaurantTransferLastAttemptAt',
                 'stripeConnectMode',
             ]
         );
@@ -323,6 +350,45 @@ function executeRestaurantTransfersBatch(
             'destination' => $restoStripeId,
             'amountEur' => $split['restaurantEur'],
         ];
+    }
+
+    if (!$previewOnly && $singleOrderId === '') {
+        $firstError = '';
+        foreach ($results as $r) {
+            if (!empty($r['error'])) {
+                $firstError = (string) $r['error'];
+                break;
+            }
+        }
+        $runAtIso = gmdate('Y-m-d\TH:i:s\Z');
+        firestorePatchFields(
+            $firebaseProjectId,
+            'settings',
+            'cron_restaurant_transfers',
+            $adminToken,
+            [
+                'lastRunAt' => ['timestampValue' => $runAtIso],
+                'triggeredBy' => ['stringValue' => $triggeredBy],
+                'phpSapi' => ['stringValue' => $phpSapi],
+                'phpVersion' => ['stringValue' => PHP_VERSION],
+                'scannedDelivered' => ['integerValue' => (string) $scannedDelivered],
+                'eligibleCount' => ['integerValue' => (string) $eligibleCount],
+                'transferredCount' => ['integerValue' => (string) $transferredCount],
+                'failedCount' => ['integerValue' => (string) $failedCount],
+                'lastError' => ['stringValue' => mb_substr($firstError, 0, 500)],
+            ],
+            [
+                'lastRunAt',
+                'triggeredBy',
+                'phpSapi',
+                'phpVersion',
+                'scannedDelivered',
+                'eligibleCount',
+                'transferredCount',
+                'failedCount',
+                'lastError',
+            ]
+        );
     }
 
     return [
@@ -357,7 +423,7 @@ if (basename(__FILE__) === basename($_SERVER['SCRIPT_FILENAME'] ?? '')) {
         sendJsonResponse(200, [
             'status' => 'online',
             'service' => 'OpenFood Restaurant J+5 Transfer API',
-            'version' => '1.0',
+            'version' => '1.1',
             'delayDays' => OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS,
             'connectMode' => 'separate_charges_and_transfers',
         ]);
