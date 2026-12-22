@@ -6,6 +6,7 @@
 
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
+require_once __DIR__ . '/_brevo_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -245,6 +246,27 @@ if ($event === 'order_created') {
     } elseif ($effectiveStatus === 4) {
         $title = 'Commande annulée ❌';
         $body = "Votre commande {$shortOrderId} chez {$restaurantName} a été annulée.";
+
+        // Track real-time order_cancelled event in Brevo
+        $custEmail = strtolower(str_replace(["\r", "\n"], '', trim(fsStr($f, 'customerEmail'))));
+        if (($custEmail === '' || !filter_var($custEmail, FILTER_VALIDATE_EMAIL)) && $orderUserId !== '') {
+            $custDoc = firestoreGetDocument($firebaseProjectId, 'users', $orderUserId, $adminToken);
+            if ($custDoc['httpCode'] === 200 && is_array($custDoc['data']['fields'] ?? null)) {
+                $custEmail = strtolower(str_replace(["\r", "\n"], '', trim(fsStr($custDoc['data']['fields'], 'email'))));
+            }
+        }
+        if ($custEmail !== '' && filter_var($custEmail, FILTER_VALIDATE_EMAIL)) {
+            $cancelReason = trim(fsStr($f, 'cancellationReason') ?: fsStr($f, 'refusalReason'));
+            $cancelledByCustomer = fsBool($f, 'isCancelledByCustomer');
+            brevoTrackEvent($custEmail, 'order_cancelled', [
+                'order_id' => $orderId,
+                'short_order_id' => $shortOrderId,
+                'reason' => $cancelReason !== '' ? $cancelReason : 'Non précisé',
+                'cancellation_step' => $cancelledByCustomer ? 'customer' : ($isAdmin ? 'admin' : 'restaurant'),
+                'restaurant_name' => $restaurantName,
+                'total' => $totalAmount,
+            ]);
+        }
     }
 
     if ($title !== '' && $body !== '' && !empty($customerTokens)) {

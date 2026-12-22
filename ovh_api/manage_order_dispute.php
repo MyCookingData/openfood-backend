@@ -181,12 +181,12 @@ if ($action === 'set_hold') {
     ];
     $mask = ['payoutHold', 'payoutHoldReason', 'payoutHoldAt'];
 
-    if (!$restoPaid && $restoTransferId === '') {
+    if (!$restoPaid) {
         if ($hold) {
             $fields['restaurantTransferStatus'] = ['stringValue' => 'on_hold'];
             $mask[] = 'restaurantTransferStatus';
         } elseif ($restoTransferStatus === 'on_hold') {
-            $fields['restaurantTransferStatus'] = ['stringValue' => 'scheduled'];
+            $fields['restaurantTransferStatus'] = ['stringValue' => ($restoTransferId !== '' ? 'transferred_escrow' : 'scheduled')];
             $mask[] = 'restaurantTransferStatus';
         }
     }
@@ -272,7 +272,7 @@ if ($action === 'refund_customer') {
     ];
     $mask = ['refundedAmount', 'refundedAt', 'stripeRefundId', 'paymentStatus'];
 
-    if ($holdResto && !$restoPaid && $restoTransferId === '') {
+    if ($holdResto && !$restoPaid) {
         $holdMsg = $note !== ''
             ? $note
             : ('Remboursement client (' . number_format($newTotalRefundedEur, 2, ',', ' ') . ' €)');
@@ -328,6 +328,14 @@ if ($action === 'transfer_restaurant_adjusted') {
         ]);
     }
 
+    $schedResp = ensureRestaurantManualPayoutSchedule($restoAcctId, $stripeSecretKey);
+    if (!$schedResp['ok']) {
+        sendJsonResponse(400, [
+            'success' => false,
+            'error' => 'Impossible de verrouiller le mode manuel sur le compte restaurant : ' . (string) ($schedResp['error'] ?? 'erreur inconnue'),
+        ]);
+    }
+
     $note = mb_substr(trim((string) ($input['note'] ?? '')), 0, 300);
     $cleanAlnum = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $orderId));
     $shortId = strlen($cleanAlnum) >= 8 ? substr($cleanAlnum, 0, 8) : strtoupper($orderId);
@@ -337,7 +345,7 @@ if ($action === 'transfer_restaurant_adjusted') {
         'currency' => 'eur',
         'destination' => $restoAcctId,
         'transfer_group' => $piInfo['transferGroup'] !== '' ? $piInfo['transferGroup'] : ('order_' . $orderId),
-        'description' => 'OpenFood - Règlement ajusté restaurant commande #' . $shortId,
+        'description' => 'OpenFood - Règlement ajusté restaurant commande #' . $shortId . ' (séquestre J+5)',
         'metadata[orderId]' => $orderId,
         'metadata[restaurantId]' => $restoId,
         'metadata[transferType]' => 'restaurant_adjusted',
@@ -364,6 +372,7 @@ if ($action === 'transfer_restaurant_adjusted') {
 
     $transferId = (string) $respData['id'];
     $adjustedEur = round($amountCents / 100.0, 2);
+    $nowIso = gmdate('Y-m-d\TH:i:s\Z');
 
     firestorePatchFields(
         $firebaseProjectId,
@@ -371,11 +380,11 @@ if ($action === 'transfer_restaurant_adjusted') {
         $orderId,
         $adminToken,
         [
-            'restaurantPaid' => ['booleanValue' => true],
-            'restaurantPaidAt' => ['timestampValue' => gmdate('Y-m-d\TH:i:s\Z')],
+            'restaurantPaid' => ['booleanValue' => false],
+            'restaurantTransferredAt' => ['timestampValue' => $nowIso],
             'restaurantAmount' => ['doubleValue' => floatval($adjustedEur)],
             'restaurantStripeTransferId' => ['stringValue' => $transferId],
-            'restaurantTransferStatus' => ['stringValue' => 'transferred'],
+            'restaurantTransferStatus' => ['stringValue' => 'transferred_escrow'],
             'payoutHold' => ['booleanValue' => false],
             'payoutHoldReason' => ['nullValue' => null],
             'payoutHoldAt' => ['nullValue' => null],
@@ -383,7 +392,7 @@ if ($action === 'transfer_restaurant_adjusted') {
         ],
         [
             'restaurantPaid',
-            'restaurantPaidAt',
+            'restaurantTransferredAt',
             'restaurantAmount',
             'restaurantStripeTransferId',
             'restaurantTransferStatus',
@@ -398,6 +407,7 @@ if ($action === 'transfer_restaurant_adjusted') {
         'success' => true,
         'orderId' => $orderId,
         'transferId' => $transferId,
+        'status' => 'transferred_escrow',
         'amountEur' => $adjustedEur,
         'destination' => $restoAcctId,
     ]);

@@ -14,7 +14,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET') {
     sendJsonResponse(200, [
         'status' => 'online',
         'service' => 'OpenFood Driver Delivery Transfer API',
-        'version' => '1.0',
+        'version' => '1.1',
         'connectMode' => 'separate_charges_and_transfers',
     ]);
 }
@@ -99,10 +99,46 @@ if ($promoId !== '') {
 
 $split = computeAuthoritativeOrderSplit($f, $restoFields, $promoFields);
 
-// Initialize restaurant transfer status to scheduled when separate charges apply and not yet settled
+// Execute J+0 escrow transfer for the restaurant share into its manual-payout Express account
 $existingRestoStatus = trim(fsStr($f, 'restaurantTransferStatus'));
 $existingRestoPaid = fsBool($f, 'restaurantPaid');
 $existingRestoTransferId = trim(fsStr($f, 'restaurantStripeTransferId'));
+$piId = trim(fsStr($f, 'stripePaymentIntentId'));
+$hasLivePi = ($piId !== '' && preg_match('/^pi_[A-Za-z0-9]+$/', $piId));
+
+$piInfo = null;
+$restoEscrowResult = null;
+$needsRestoEscrow = (
+    !$existingRestoPaid
+    && $existingRestoTransferId === ''
+    && !fsBool($f, 'payoutHold')
+    && $split['restaurantCents'] > 0
+    && $hasLivePi
+);
+if ($needsRestoEscrow) {
+    $piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
+    if ($piInfo['ok']) {
+        $restoEscrowResult = executeRestaurantEscrowTransferForOrder(
+            $orderId,
+            $f,
+            $restoFields,
+            $promoFields,
+            $piInfo,
+            $stripeSecretKey,
+            $firebaseProjectId,
+            $adminToken,
+            'delivery_j0:' . $callerUid
+        );
+    } else {
+        $restoEscrowResult = [
+            'ok' => false,
+            'status' => 'failed',
+            'error' => 'Impossible de vérifier le paiement Stripe : ' . $piInfo['error'],
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+}
+
 $baseOrderPatch = [
     'stripeConnectMode' => ['stringValue' => 'separate_charges_and_transfers'],
     'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
@@ -119,7 +155,7 @@ if ($promoId !== '' || trim(fsStr($f, 'promoFundedBy')) !== '') {
     }
 }
 
-if (!$existingRestoPaid && $existingRestoTransferId === '' && $existingRestoStatus === '' && $split['restaurantCents'] > 0) {
+if ($restoEscrowResult === null && !$existingRestoPaid && $existingRestoTransferId === '' && $existingRestoStatus === '' && $split['restaurantCents'] > 0) {
     $baseOrderPatch['restaurantTransferStatus'] = ['stringValue' => 'scheduled'];
     $baseMask[] = 'restaurantTransferStatus';
 }
@@ -134,6 +170,7 @@ if ($alreadyPaid || $existingDriverTransferId !== '') {
         'transferred' => false,
         'transferId' => $existingDriverTransferId !== '' ? $existingDriverTransferId : null,
         'amountEur' => $split['driverEur'],
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
@@ -146,6 +183,7 @@ if (fsBool($f, 'payoutHold')) {
         'transferred' => false,
         'skipped' => true,
         'reason' => 'order_on_hold',
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
@@ -158,6 +196,7 @@ if ($driverId === '') {
         'transferred' => false,
         'skipped' => true,
         'reason' => 'no_driver_assigned',
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
@@ -172,11 +211,11 @@ if ($split['driverCents'] <= 0) {
         'transferred' => false,
         'skipped' => true,
         'reason' => 'zero_delivery_fee',
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
-$piId = trim(fsStr($f, 'stripePaymentIntentId'));
-if ($piId === '' || !preg_match('/^pi_[A-Za-z0-9]+$/', $piId)) {
+if (!$hasLivePi) {
     $baseOrderPatch['driverPayout'] = ['doubleValue' => floatval($split['driverEur'])];
     $baseOrderPatch['driverTransferStatus'] = ['stringValue' => 'skipped'];
     $baseMask[] = 'driverPayout';
@@ -187,6 +226,7 @@ if ($piId === '' || !preg_match('/^pi_[A-Za-z0-9]+$/', $piId)) {
         'transferred' => false,
         'skipped' => true,
         'reason' => 'mock_or_missing_payment_intent',
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
@@ -208,12 +248,15 @@ if (!preg_match('/^acct_[A-Za-z0-9]+$/', $driverStripeAccountId)) {
         'skipped' => true,
         'reason' => 'no_driver_stripe_account',
         'amountEur' => $split['driverEur'],
+        'restaurantEscrow' => $restoEscrowResult,
     ]);
 }
 
-$piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
+if ($piInfo === null) {
+    $piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
+}
 if (!$piInfo['ok']) {
-    sendJsonResponse(500, ['success' => false, 'error' => 'Impossible de vérifier le paiement Stripe : ' . $piInfo['error']]);
+    sendJsonResponse(500, ['success' => false, 'error' => 'Impossible de vérifier le paiement Stripe : ' . $piInfo['error'], 'restaurantEscrow' => $restoEscrowResult]);
 }
 if ($piInfo['status'] !== 'succeeded' || $piInfo['amountRefunded'] > 0 || $piInfo['disputed']) {
     $baseOrderPatch['driverPayout'] = ['doubleValue' => floatval($split['driverEur'])];
@@ -306,4 +349,5 @@ sendJsonResponse(200, [
     'destination' => $driverStripeAccountId,
     'amountEur' => $split['driverEur'],
     'amountCents' => $split['driverCents'],
+    'restaurantEscrow' => $restoEscrowResult,
 ]);

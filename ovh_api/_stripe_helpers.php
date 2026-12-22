@@ -102,10 +102,10 @@ function stripePost(string $endpoint, string $stripeSecretKey, array $postFields
     return httpRequest('POST', $endpoint, $headers, $body, 20);
 }
 
-function stripeGet(string $endpoint, string $stripeSecretKey): array {
-    $headers = [
+function stripeGet(string $endpoint, string $stripeSecretKey, array $extraHeaders = []): array {
+    $headers = array_merge([
         'Authorization: Bearer ' . $stripeSecretKey,
-    ];
+    ], $extraHeaders);
     return httpRequest('GET', $endpoint, $headers, null, 20);
 }
 
@@ -725,5 +725,348 @@ function fcmSendPushMessage(
         'ok' => true,
         'httpCode' => (int) $resp['httpCode'],
         'messageName' => (string) ($resp['data']['name'] ?? ''),
+    ];
+}
+
+/**
+ * Ensures a connected restaurant Express account has manual bank payouts so J+0 escrowed funds
+ * are never automatically swept to the restaurant's IBAN before the J+5 release window.
+ */
+function ensureRestaurantManualPayoutSchedule(string $accountId, string $stripeSecretKey): array {
+    if (!preg_match('/^acct_[A-Za-z0-9]+$/', $accountId)) {
+        return ['ok' => false, 'error' => 'ID de compte Stripe invalide (acct_... attendu).'];
+    }
+
+    $resp = stripePost(
+        'https://api.stripe.com/v1/accounts/' . rawurlencode($accountId),
+        $stripeSecretKey,
+        ['settings[payouts][schedule][interval]' => 'manual']
+    );
+    if ($resp['error'] === null && $resp['httpCode'] >= 200 && $resp['httpCode'] < 300) {
+        return ['ok' => true, 'method' => 'accounts_v1'];
+    }
+
+    $firstErr = (string) ($resp['data']['error']['message'] ?? ($resp['error'] ?? ('HTTP ' . $resp['httpCode'])));
+
+    // Fallback: Balance Settings API (Stripe-Account header)
+    $fbResp = stripePost(
+        'https://api.stripe.com/v1/balance_settings',
+        $stripeSecretKey,
+        ['payments[payouts][schedule][interval]' => 'manual'],
+        ['Stripe-Account: ' . $accountId]
+    );
+    if ($fbResp['error'] === null && $fbResp['httpCode'] >= 200 && $fbResp['httpCode'] < 300) {
+        return ['ok' => true, 'method' => 'balance_settings'];
+    }
+
+    $fbErr = (string) ($fbResp['data']['error']['message'] ?? ($fbResp['error'] ?? ('HTTP ' . $fbResp['httpCode'])));
+    return [
+        'ok' => false,
+        'error' => "accounts_v1: {$firstErr} | balance_settings: {$fbErr}",
+    ];
+}
+
+/**
+ * Fetches available and pending EUR balances for a Stripe Connect Express account.
+ */
+function getConnectedAccountAvailableEurCents(string $accountId, string $stripeSecretKey): array {
+    if (!preg_match('/^acct_[A-Za-z0-9]+$/', $accountId)) {
+        return ['ok' => false, 'error' => 'ID de compte Stripe invalide.', 'availableCents' => 0, 'pendingCents' => 0];
+    }
+
+    $resp = stripeGet(
+        'https://api.stripe.com/v1/balance',
+        $stripeSecretKey,
+        ['Stripe-Account: ' . $accountId]
+    );
+    if ($resp['error'] !== null || $resp['httpCode'] < 200 || $resp['httpCode'] >= 300 || !is_array($resp['data'])) {
+        $msg = (string) ($resp['data']['error']['message'] ?? ($resp['error'] ?? ('HTTP ' . $resp['httpCode'])));
+        return ['ok' => false, 'error' => $msg, 'availableCents' => 0, 'pendingCents' => 0];
+    }
+
+    $availableCents = 0;
+    foreach (($resp['data']['available'] ?? []) as $entry) {
+        if (is_array($entry) && strtolower((string) ($entry['currency'] ?? '')) === 'eur') {
+            $availableCents += (int) ($entry['amount'] ?? 0);
+        }
+    }
+    $pendingCents = 0;
+    foreach (($resp['data']['pending'] ?? []) as $entry) {
+        if (is_array($entry) && strtolower((string) ($entry['currency'] ?? '')) === 'eur') {
+            $pendingCents += (int) ($entry['amount'] ?? 0);
+        }
+    }
+
+    return [
+        'ok' => true,
+        'availableCents' => $availableCents,
+        'pendingCents' => $pendingCents,
+    ];
+}
+
+/**
+ * Executes the idempotent J+0 escrow transfer of the restaurant's net share into its
+ * manual-payout Stripe Connect Express wallet (funds remain held until J+5 payout release).
+ */
+function executeRestaurantEscrowTransferForOrder(
+    string $orderId,
+    array $orderFields,
+    array $restoFields,
+    array $promoFields,
+    array $piInfo,
+    string $stripeSecretKey,
+    string $firebaseProjectId,
+    string $adminToken,
+    string $triggeredBy,
+    bool $scheduleAlreadyVerified = false
+): array {
+    $split = computeAuthoritativeOrderSplit($orderFields, $restoFields, $promoFields);
+    $existingRestoPaid = fsBool($orderFields, 'restaurantPaid');
+    $existingTransferId = trim(fsStr($orderFields, 'restaurantStripeTransferId'));
+
+    if ($existingRestoPaid || $existingTransferId !== '') {
+        return [
+            'ok' => true,
+            'skipped' => true,
+            'reason' => 'already_transferred',
+            'transferId' => $existingTransferId !== '' ? $existingTransferId : null,
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    if (fsBool($orderFields, 'payoutHold')) {
+        return [
+            'ok' => true,
+            'skipped' => true,
+            'status' => 'on_hold',
+            'reason' => trim(fsStr($orderFields, 'payoutHoldReason')),
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    if ($split['restaurantCents'] <= 0) {
+        return [
+            'ok' => true,
+            'skipped' => true,
+            'reason' => 'zero_amount',
+            'amountEur' => 0.0,
+        ];
+    }
+
+    $restoId = trim(fsStr($orderFields, 'restaurantId'));
+    $restoStripeId = trim(fsStr($restoFields, 'stripeAccountId'));
+    if (!preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId)) {
+        firestorePatchFields(
+            $firebaseProjectId,
+            'orders',
+            $orderId,
+            $adminToken,
+            [
+                'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                'restaurantTransferStatus' => ['stringValue' => 'pending_account'],
+            ],
+            ['restaurantAmount', 'restaurantTransferStatus']
+        );
+        return [
+            'ok' => false,
+            'skipped' => true,
+            'status' => 'pending_account',
+            'error' => 'Compte Stripe Connect restaurant manquant.',
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    if (!empty($piInfo['hasLegacyTransferData'])) {
+        firestorePatchFields(
+            $firebaseProjectId,
+            'orders',
+            $orderId,
+            $adminToken,
+            [
+                'restaurantPaid' => ['booleanValue' => true],
+                'restaurantTransferStatus' => ['stringValue' => 'legacy_destination_charge'],
+            ],
+            ['restaurantPaid', 'restaurantTransferStatus']
+        );
+        return [
+            'ok' => true,
+            'skipped' => true,
+            'status' => 'legacy_destination_charge',
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    $piStatus = (string) ($piInfo['status'] ?? '');
+    if ($piStatus !== 'succeeded') {
+        return [
+            'ok' => false,
+            'skipped' => true,
+            'status' => 'payment_not_succeeded',
+            'stripeStatus' => $piStatus,
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    if (((int) ($piInfo['amountRefunded'] ?? 0)) > 0 || !empty($piInfo['disputed'])) {
+        firestorePatchFields(
+            $firebaseProjectId,
+            'orders',
+            $orderId,
+            $adminToken,
+            ['restaurantTransferStatus' => ['stringValue' => 'blocked_refund_or_dispute']],
+            ['restaurantTransferStatus']
+        );
+        return [
+            'ok' => false,
+            'skipped' => true,
+            'status' => 'blocked_refund_or_dispute',
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    $scheduleMethod = 'cached';
+    if (!$scheduleAlreadyVerified) {
+        $schedResp = ensureRestaurantManualPayoutSchedule($restoStripeId, $stripeSecretKey);
+        if (!$schedResp['ok']) {
+            $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
+            $errMsg = 'Mode manuel non activé sur le compte restaurant : ' . (string) ($schedResp['error'] ?? 'erreur inconnue');
+            firestorePatchFields(
+                $firebaseProjectId,
+                'orders',
+                $orderId,
+                $adminToken,
+                [
+                    'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                    'restaurantTransferStatus' => ['stringValue' => 'failed'],
+                    'restaurantTransferError' => ['stringValue' => mb_substr($errMsg, 0, 500)],
+                    'restaurantTransferLastAttemptAt' => ['timestampValue' => $attemptIso],
+                ],
+                ['restaurantAmount', 'restaurantTransferStatus', 'restaurantTransferError', 'restaurantTransferLastAttemptAt']
+            );
+            return [
+                'ok' => false,
+                'status' => 'failed',
+                'error' => $errMsg,
+                'amountEur' => $split['restaurantEur'],
+            ];
+        }
+        $scheduleMethod = (string) ($schedResp['method'] ?? 'accounts_v1');
+    }
+
+    $cleanAlnum = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $orderId));
+    $shortId = strlen($cleanAlnum) >= 8 ? substr($cleanAlnum, 0, 8) : strtoupper($orderId);
+
+    $transferFields = [
+        'amount' => $split['restaurantCents'],
+        'currency' => 'eur',
+        'destination' => $restoStripeId,
+        'transfer_group' => ((string) ($piInfo['transferGroup'] ?? '')) !== '' ? (string) $piInfo['transferGroup'] : ('order_' . $orderId),
+        'description' => 'OpenFood - Séquestre restaurant commande #' . $shortId . ' (J+0 → J+5)',
+        'metadata[orderId]' => $orderId,
+        'metadata[restaurantId]' => $restoId,
+        'metadata[transferType]' => 'restaurant_j0_escrow',
+        'metadata[foodAmountCents]' => (string) $split['foodAmountCents'],
+        'metadata[commissionCents]' => (string) $split['commissionCents'],
+        'metadata[promoFundedBy]' => $split['promoFundedBy'],
+        'metadata[triggeredBy]' => $triggeredBy,
+    ];
+    $chargeId = (string) ($piInfo['chargeId'] ?? '');
+    $useSourceTx = ($chargeId !== '' && empty($split['requiresPlatformBalanceFunding']));
+    if ($useSourceTx) {
+        $transferFields['source_transaction'] = $chargeId;
+    }
+    $idempotencySuffix = $useSourceTx ? '_src' : '_bal';
+    $idempotencyKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . $idempotencySuffix;
+
+    $stripeResp = stripePost(
+        'https://api.stripe.com/v1/transfers',
+        $stripeSecretKey,
+        $transferFields,
+        ['Idempotency-Key: ' . $idempotencyKey]
+    );
+
+    $respData = $stripeResp['data'] ?? [];
+    if ($useSourceTx && ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id']))) {
+        $firstErrMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ''));
+        $isDestOrCapabilityErr = (stripos($firstErrMsg, 'destination') !== false || stripos($firstErrMsg, 'capabilities') !== false || stripos($firstErrMsg, 'capability') !== false);
+        if (!$isDestOrCapabilityErr) {
+            unset($transferFields['source_transaction']);
+            $fallbackKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . '_bal';
+            $stripeResp = stripePost(
+                'https://api.stripe.com/v1/transfers',
+                $stripeSecretKey,
+                $transferFields,
+                ['Idempotency-Key: ' . $fallbackKey]
+            );
+            $respData = $stripeResp['data'] ?? [];
+        }
+    }
+
+    if ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id'])) {
+        $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
+        $errMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ('HTTP ' . $stripeResp['httpCode'])));
+        firestorePatchFields(
+            $firebaseProjectId,
+            'orders',
+            $orderId,
+            $adminToken,
+            [
+                'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                'restaurantTransferStatus' => ['stringValue' => 'failed'],
+                'restaurantTransferError' => ['stringValue' => mb_substr($errMsg, 0, 500)],
+                'restaurantTransferLastAttemptAt' => ['timestampValue' => $attemptIso],
+            ],
+            ['restaurantAmount', 'restaurantTransferStatus', 'restaurantTransferError', 'restaurantTransferLastAttemptAt']
+        );
+        return [
+            'ok' => false,
+            'status' => 'failed',
+            'error' => $errMsg,
+            'amountEur' => $split['restaurantEur'],
+        ];
+    }
+
+    $transferId = (string) $respData['id'];
+    $nowIso = gmdate('Y-m-d\TH:i:s\Z');
+    firestorePatchFields(
+        $firebaseProjectId,
+        'orders',
+        $orderId,
+        $adminToken,
+        [
+            'restaurantPaid' => ['booleanValue' => false],
+            'restaurantTransferredAt' => ['timestampValue' => $nowIso],
+            'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+            'platformShareAmount' => ['doubleValue' => floatval($split['platformGrossEur'])],
+            'feeShareMode' => ['stringValue' => $split['feeShareMode']],
+            'restaurantStripeTransferId' => ['stringValue' => $transferId],
+            'restaurantTransferStatus' => ['stringValue' => 'transferred_escrow'],
+            'restaurantTransferError' => ['stringValue' => ''],
+            'restaurantTransferLastAttemptAt' => ['timestampValue' => $nowIso],
+            'stripeConnectMode' => ['stringValue' => 'separate_charges_and_transfers'],
+        ],
+        [
+            'restaurantPaid',
+            'restaurantTransferredAt',
+            'restaurantAmount',
+            'platformShareAmount',
+            'feeShareMode',
+            'restaurantStripeTransferId',
+            'restaurantTransferStatus',
+            'restaurantTransferError',
+            'restaurantTransferLastAttemptAt',
+            'stripeConnectMode',
+        ]
+    );
+
+    return [
+        'ok' => true,
+        'transferred' => true,
+        'status' => 'transferred_escrow',
+        'transferId' => $transferId,
+        'destination' => $restoStripeId,
+        'amountEur' => $split['restaurantEur'],
+        'amountCents' => $split['restaurantCents'],
+        'manualScheduleMethod' => $scheduleMethod,
     ];
 }

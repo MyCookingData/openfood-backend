@@ -5,6 +5,7 @@
 
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
+require_once __DIR__ . '/_brevo_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -304,23 +305,23 @@ $netItemsVat = round($grossTotalVat * $scale, 2);
 $orderDateStr = fmtDateMartinique($createdAtIso, $createdTs);
 $deliveredDateStr = fmtDateMartinique($deliveredAtIso, time());
 
-$safeCustName = htmlspecialchars($customerName, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeRestoName = htmlspecialchars($restaurantName, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeRestoAddr = htmlspecialchars($restaurantAddress, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeRestoPhone = htmlspecialchars($restaurantPhone, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeAddress = htmlspecialchars($isClickAndCollect ? 'À emporter (Click & Collect)' : $deliveryAddress, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeDriver = htmlspecialchars($driverName, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeOrderRef = htmlspecialchars('#' . $shortId, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeInvoiceRef = htmlspecialchars($invoiceNumber, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeOrderDate = htmlspecialchars($orderDateStr, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-$safeDeliveredDate = htmlspecialchars($deliveredDateStr, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
+$safeCustName = htmlspecialchars($customerName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeRestoName = htmlspecialchars($restaurantName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeRestoAddr = htmlspecialchars($restaurantAddress, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeRestoPhone = htmlspecialchars($restaurantPhone, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeAddress = htmlspecialchars($isClickAndCollect ? 'À emporter (Click & Collect)' : $deliveryAddress, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeDriver = htmlspecialchars($driverName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeOrderRef = htmlspecialchars('#' . $shortId, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeInvoiceRef = htmlspecialchars($invoiceNumber, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeOrderDate = htmlspecialchars($orderDateStr, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$safeDeliveredDate = htmlspecialchars($deliveredDateStr, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
 $itemsRowsHtml = '';
 foreach ($parsedItems as $row) {
-    $n = htmlspecialchars($row['name'], ENT_QUOTES | ENT_UTF-8, 'UTF-8');
+    $n = htmlspecialchars($row['name'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $q = (int) $row['qty'];
     $optHtml = $row['options'] !== ''
-        ? '<br><span style="font-size:12px; color:#718096;">' . htmlspecialchars($row['options'], ENT_QUOTES | ENT_UTF-8, 'UTF-8') . '</span>'
+        ? '<br><span style="font-size:12px; color:#718096;">' . htmlspecialchars($row['options'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</span>'
         : '';
     if ($type === 'order_delivered') {
         $itemsRowsHtml .= '<tr>'
@@ -339,7 +340,7 @@ foreach ($parsedItems as $row) {
 
 $summaryRowsHtml = '<tr><td style="padding:5px 0; color:#4A5568; font-size:14px;">Sous-total articles TTC</td><td style="padding:5px 0; text-align:right; font-size:14px;">' . fmtEur($subtotalTTC) . '</td></tr>';
 if ($discountAmount > 0) {
-    $promoLabel = $promoCodeId !== '' ? ' (' . htmlspecialchars($promoCodeId, ENT_QUOTES | ENT_UTF-8, 'UTF-8') . ')' : '';
+    $promoLabel = $promoCodeId !== '' ? ' (' . htmlspecialchars($promoCodeId, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ')' : '';
     $summaryRowsHtml .= '<tr><td style="padding:5px 0; color:#2E7D32; font-size:14px;">Remise promo' . $promoLabel . '</td><td style="padding:5px 0; text-align:right; color:#2E7D32; font-weight:600; font-size:14px;">-' . fmtEur($discountAmount) . '</td></tr>';
 }
 if (!$isClickAndCollect) {
@@ -362,7 +363,7 @@ if ($type === 'order_delivered' && $grossSubtotalTTC > 0) {
     }
     $vatDetailHtml = '<div style="margin-top:12px; padding:10px 12px; background:#F8FAFC; border-radius:8px; font-size:12px; color:#4A5568; line-height:18px;">'
         . '<strong>Détail TVA articles :</strong> Total HT ' . fmtEur($netItemsHT) . ' • Total TVA ' . fmtEur($netItemsVat)
-        . (!empty($vatLines) ? '<br>' . htmlspecialchars(implode(' | ', $vatLines), ENT_QUOTES | ENT_UTF-8, 'UTF-8') : '')
+        . (!empty($vatLines) ? '<br>' . htmlspecialchars(implode(' | ', $vatLines), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : '')
         . '</div>';
 }
 
@@ -393,7 +394,7 @@ if ($type === 'order_delivered') {
         . "</tr></thead>";
     $paymentLabel = ($paymentStatus === 'cancelled') ? 'Annulé' : 'Payée par carte / Stripe';
     $paymentRef = ($paymentIntentId !== '' && strpos($paymentIntentId, 'pi_mock') !== 0)
-        ? ' • Réf. ' . htmlspecialchars(substr($paymentIntentId, 0, 18) . '…', ENT_QUOTES | ENT_UTF-8, 'UTF-8')
+        ? ' • Réf. ' . htmlspecialchars(substr($paymentIntentId, 0, 18) . '…', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
         : '';
     $footerNote = "<p style=\"font-size:12px; color:#718096; margin:16px 0 0 0;\">"
         . "Statut du règlement : <strong>{$paymentLabel}</strong>{$paymentRef}<br>"
@@ -475,24 +476,90 @@ $htmlBody = <<<HTML
 </html>
 HTML;
 
-$encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-$headers = implode("\r\n", [
-    'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=UTF-8',
-    'From: OpenFood <noreply@openfood.fr>',
-    'Reply-To: contact@openfood.fr',
+$mailRes = sendOpenFoodTransactionalEmail([
+    'toEmail' => $recipientEmail,
+    'toName' => $customerName,
+    'subject' => $subject,
+    'htmlContent' => $htmlBody,
+    'tags' => ['openfood', $type],
 ]);
-
-$sent = @mail($recipientEmail, $encodedSubject, $htmlBody, $headers, '-f noreply@openfood.fr');
-if (!$sent) {
+if (empty($mailRes['sent'])) {
     sendJsonResponse(500, [
         'success' => false,
         'emailSent' => false,
-        'error' => "L'envoi automatique de l'e-mail via OVH a échoué.",
+        'provider' => $mailRes['provider'] ?? 'unknown',
+        'error' => (string) ($mailRes['error'] ?? "L'envoi automatique de l'e-mail a échoué."),
     ]);
 }
 
+brevoUpsertSingleContact(
+    'customers',
+    $recipientEmail,
+    $customerName,
+    $customerPhone,
+    [
+        'OPENFOOD_ROLE' => 'customer',
+        'USER_TYPE' => 'client',
+        'OPENFOOD_UID' => $orderUserId,
+        'DERNIERE_COMMANDE' => gmdate('Y-m-d', $createdTs),
+        'LAST_ORDER_DATE' => gmdate('Y-m-d', $createdTs),
+    ]
+);
+
 $nowIso = gmdate('Y-m-d\TH:i:s\Z');
+
+// Real-time behavioral events via Brevo /v3/events (only on first send to avoid duplicates)
+if ($type === 'order_created' && $confirmationSentAt === '') {
+    $eventItems = [];
+    foreach (array_slice($parsedItems, 0, 20) as $piRow) {
+        $eventItems[] = [
+            'name' => $piRow['name'],
+            'qty' => (int) $piRow['qty'],
+            'line_ttc' => round((float) $piRow['lineTTC'], 2),
+        ];
+    }
+    brevoTrackEvent($recipientEmail, 'order_placed', [
+        'order_id' => $orderId,
+        'short_order_id' => $shortId,
+        'total' => $totalAmount,
+        'restaurant_id' => $orderRestaurantId,
+        'restaurant_name' => $restaurantName,
+        'is_click_and_collect' => $isClickAndCollect,
+        'items_count' => count($parsedItems),
+        'items' => $eventItems,
+        'timestamp' => $createdAtIso !== '' ? $createdAtIso : $nowIso,
+    ]);
+    if ($promoCodeId !== '' || $discountAmount > 0) {
+        brevoTrackEvent($recipientEmail, 'promo_used', [
+            'promo_code' => $promoCodeId !== '' ? $promoCodeId : 'REMISE',
+            'discount_amount' => $discountAmount,
+            'order_id' => $orderId,
+            'total_after_discount' => $totalAmount,
+            'restaurant_name' => $restaurantName,
+        ]);
+    }
+} elseif ($type === 'order_delivered' && $invoiceSentAt === '') {
+    $deliveredTs = $deliveredAtIso !== '' ? (strtotime($deliveredAtIso) ?: time()) : time();
+    $deliveryDurationMin = max(0, (int) round(($deliveredTs - $createdTs) / 60));
+    $completedProps = [
+        'order_id' => $orderId,
+        'short_order_id' => $shortId,
+        'invoice_number' => $invoiceNumber,
+        'total' => $totalAmount,
+        'points_earned' => (int) floor($totalAmount),
+        'restaurant_id' => $orderRestaurantId,
+        'restaurant_name' => $restaurantName,
+        'driver_name' => $driverName,
+        'delivery_duration' => $deliveryDurationMin,
+        'timestamp' => $deliveredAtIso !== '' ? $deliveredAtIso : $nowIso,
+    ];
+    $existingRating = fsNum($f, 'clientRating');
+    if ($existingRating !== null && $existingRating >= 1 && $existingRating <= 5) {
+        $completedProps['client_rating'] = (int) $existingRating;
+    }
+    brevoTrackEvent($recipientEmail, 'order_completed', $completedProps);
+}
+
 $patchFields = [
     'customerEmail' => ['stringValue' => $recipientEmail],
 ];
@@ -513,6 +580,7 @@ firestorePatchFields($firebaseProjectId, 'orders', $orderId, $adminToken, $patch
 sendJsonResponse(200, [
     'success' => true,
     'emailSent' => true,
+    'provider' => (string) ($mailRes['provider'] ?? 'ovh'),
     'type' => $type,
     'to' => $recipientEmail,
     'orderId' => $orderId,

@@ -80,6 +80,8 @@ yarn-error.log
 # Secrets & Service Account Credentials (never commit)
 ovh_api/_stripe_config.php
 ovh_api/_firebase_config.php
+ovh_api/_brevo_secret.json
+ovh_api/_brevo_failed_queue.json
 *serviceAccount*.json
 **/*serviceAccount*.json
 

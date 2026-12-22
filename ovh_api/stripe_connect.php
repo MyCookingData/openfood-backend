@@ -5,6 +5,7 @@
 
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
+require_once __DIR__ . '/_brevo_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -68,8 +69,12 @@ function ensureConnectExpressAccount(
     if (preg_match('/^acct_[A-Za-z0-9]+$/', $existingAcct)) {
         $checkResp = stripeGet('https://api.stripe.com/v1/accounts/' . rawurlencode($existingAcct), $stripeSecretKey);
         if ($checkResp['httpCode'] >= 200 && $checkResp['httpCode'] < 300 && !empty($checkResp['data']['id'])) {
+            $verifiedAccountId = (string) $checkResp['data']['id'];
+            if ($entityType === 'restaurant') {
+                ensureRestaurantManualPayoutSchedule($verifiedAccountId, $stripeSecretKey);
+            }
             return [
-                'accountId' => (string) $checkResp['data']['id'],
+                'accountId' => $verifiedAccountId,
                 'created' => false,
                 'partnerName' => $providedName !== '' ? $providedName : fsStr($fields, 'name'),
                 'partnerEmail' => $providedEmail !== '' ? $providedEmail : fsStr($fields, 'email'),
@@ -92,6 +97,9 @@ function ensureConnectExpressAccount(
         'metadata[platform]' => 'openfood',
         'metadata[createdByAdmin]' => $callerUid,
     ];
+    if ($entityType === 'restaurant') {
+        $accountFields['settings[payouts][schedule][interval]'] = 'manual';
+    }
     if ($cleanEmail !== '' && filter_var($cleanEmail, FILTER_VALIDATE_EMAIL)) {
         $accountFields['email'] = $cleanEmail;
     }
@@ -167,8 +175,8 @@ function buildOnboardingEmailHtml(
     string $onboardingUrl,
     int $validDays = OPENFOOD_CONNECT_LINK_TTL_DAYS
 ): string {
-    $safeName = htmlspecialchars(trim($partnerName) !== '' ? $partnerName : 'Partenaire', ENT_QUOTES | ENT_UTF-8, 'UTF-8');
-    $safeUrl = htmlspecialchars($onboardingUrl, ENT_QUOTES | ENT_UTF-8, 'UTF-8');
+    $safeName = htmlspecialchars(trim($partnerName) !== '' ? $partnerName : 'Partenaire', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $safeUrl = htmlspecialchars($onboardingUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $roleLabel = ($entityType === 'restaurant') ? 'votre restaurant' : 'votre compte livreur';
 
     return <<<HTML
@@ -308,32 +316,44 @@ if ($action === 'create_and_link') {
 
     $effectiveName = $partnerName !== '' ? $partnerName : (string) ($acctInfo['partnerName'] ?? 'Partenaire');
     $subject = 'OpenFood — Activez vos paiements Stripe Connect';
-    $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
     $htmlBody = buildOnboardingEmailHtml($effectiveName, $entityType, $linkInfo['onboardingUrl'], $linkInfo['validDays']);
 
-    $headers = implode("\r\n", [
-        'MIME-Version: 1.0',
-        'Content-Type: text/html; charset=UTF-8',
-        'From: OpenFood <noreply@openfood.fr>',
-        'Reply-To: contact@openfood.fr',
+    $mailRes = sendOpenFoodTransactionalEmail([
+        'toEmail' => $cleanEmail,
+        'toName' => $effectiveName,
+        'subject' => $subject,
+        'htmlContent' => $htmlBody,
+        'tags' => ['openfood', 'stripe_connect', $entityType],
     ]);
 
-    $sent = @mail($cleanEmail, $encodedSubject, $htmlBody, $headers, '-f noreply@openfood.fr');
-    if (!$sent) {
+    brevoUpsertSingleContact(
+        $entityType === 'restaurant' ? 'restaurants' : 'drivers',
+        $cleanEmail,
+        $effectiveName,
+        '',
+        [
+            'OPENFOOD_ROLE' => $entityType,
+            'OPENFOOD_UID' => $entityId,
+        ]
+    );
+
+    if (empty($mailRes['sent'])) {
         sendJsonResponse(500, [
             'success' => false,
             'emailSent' => false,
+            'provider' => (string) ($mailRes['provider'] ?? 'unknown'),
             'accountId' => $acctInfo['accountId'],
             'onboardingUrl' => $linkInfo['onboardingUrl'],
             'expiresAt' => $linkInfo['expiresAt'],
             'validDays' => $linkInfo['validDays'],
-            'error' => "L'envoi automatique de l'e-mail via OVH a échoué, mais vous pouvez copier le lien ci-dessous.",
+            'error' => "L'envoi automatique de l'e-mail a échoué, mais vous pouvez copier le lien ci-dessous.",
         ]);
     }
 
     sendJsonResponse(200, [
         'success' => true,
         'emailSent' => true,
+        'provider' => (string) ($mailRes['provider'] ?? 'ovh'),
         'to' => $cleanEmail,
         'accountId' => $acctInfo['accountId'],
         'created' => $acctInfo['created'],

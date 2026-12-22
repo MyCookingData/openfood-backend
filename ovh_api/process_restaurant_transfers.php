@@ -12,6 +12,7 @@ if (!defined('OPENFOOD_TRANSFERS_REPORT_EMAIL')) {
 }
 
 require_once __DIR__ . '/_stripe_helpers.php';
+require_once __DIR__ . '/_brevo_helpers.php';
 
 function formatTransfersShortOrderId(string $orderId): string {
     $cleanAlnum = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $orderId));
@@ -37,6 +38,7 @@ function sendRestaurantTransfersReportEmail(
     $scanned = (int) ($payload['scannedDelivered'] ?? 0);
     $eligible = (int) ($payload['eligibleCount'] ?? 0);
     $transferred = (int) ($payload['transferredCount'] ?? 0);
+    $escrowed = (int) ($payload['escrowedCount'] ?? 0);
     $notDue = (int) ($payload['skippedNotDueCount'] ?? 0);
     $legacy = (int) ($payload['skippedLegacyCount'] ?? 0);
     $noAccount = (int) ($payload['skippedNoAccountCount'] ?? 0);
@@ -44,6 +46,7 @@ function sendRestaurantTransfersReportEmail(
     $blocked = (int) ($payload['blockedCount'] ?? 0);
     $failed = (int) ($payload['failedCount'] ?? 0);
     $totalEur = number_format((float) ($payload['totalTransferredEur'] ?? 0.0), 2, ',', ' ');
+    $totalEscrowedEur = number_format((float) ($payload['totalEscrowedEur'] ?? 0.0), 2, ',', ' ');
     $results = is_array($payload['results'] ?? null) ? $payload['results'] : [];
     $fatalError = trim((string) ($payload['error'] ?? ''));
 
@@ -61,7 +64,11 @@ function sendRestaurantTransfersReportEmail(
     $subject = "{$subjectPrefix}OpenFood — Récapitulatif virements Stripe J+{$delayDays} ({$dateTitle}) : {$transferred} viré(s), {$totalEur} €";
 
     $statusLabels = [
-        'transferred' => ['Virement effectué', '#166534', '#DCFCE7'],
+        'transferred' => ['Virement IBAN effectué', '#166534', '#DCFCE7'],
+        'escrowed_waiting_j5' => ['Isolé en séquestre (< J+5)', '#0369A1', '#E0F2FE'],
+        'awaiting_stripe_settlement' => ['En attente dispo Stripe', '#92400E', '#FEF3C7'],
+        'pending_kyc_iban' => ['KYC / IBAN incomplet', '#9A3412', '#FFEDD5'],
+        'reversed' => ['Repris (annulé)', '#64748B', '#F1F5F9'],
         'not_due_yet' => ['En attente (< J+5)', '#475569', '#F1F5F9'],
         'on_hold' => ['Gelé (litige)', '#9A3412', '#FFEDD5'],
         'pending_account' => ['Compte Stripe manquant', '#991B1B', '#FEE2E2'],
@@ -93,6 +100,9 @@ function sendRestaurantTransfersReportEmail(
             $amtSafe = htmlspecialchars($amtVal, ENT_QUOTES, 'UTF-8');
 
             $detailParts = [];
+            if (!empty($entry['payoutId'])) {
+                $detailParts[] = 'Payout: ' . (string) $entry['payoutId'];
+            }
             if (!empty($entry['transferId'])) {
                 $detailParts[] = 'Transfer: ' . (string) $entry['transferId'];
             }
@@ -139,6 +149,7 @@ function sendRestaurantTransfersReportEmail(
     $phpSapi = htmlspecialchars((string) ($meta['phpSapi'] ?? PHP_SAPI), ENT_QUOTES, 'UTF-8');
     $phpVer = htmlspecialchars(PHP_VERSION, ENT_QUOTES, 'UTF-8');
     $totalSafe = htmlspecialchars($totalEur, ENT_QUOTES, 'UTF-8');
+    $totalEscrowedSafe = htmlspecialchars($totalEscrowedEur, ENT_QUOTES, 'UTF-8');
     $headerBg = $hasAlert ? '#B45309' : '#1E8B3A';
 
     $htmlBody = <<<HTML
@@ -171,7 +182,7 @@ function sendRestaurantTransfersReportEmail(
                 </tr>
                 <tr>
                   <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:12.5px;color:#475569;">
-                    En attente &lt; J+{$delayDays} : {$notDue} • Gelées : {$onHold}
+                    Séquestre J+0 : {$escrowed} ({$totalEscrowedSafe} €) • En attente &lt; J+{$delayDays} : {$notDue} • Gelées : {$onHold}
                   </td>
                   <td style="padding:10px 12px;background-color:#F8FAFC;border:1px solid #E2E8F0;font-size:12.5px;color:#475569;">
                     Compte manquant : {$noAccount} • Bloquées : {$blocked} • Anciens : {$legacy} • <strong style="color:#991B1B;">Échecs : {$failed}</strong>
@@ -209,15 +220,14 @@ function sendRestaurantTransfersReportEmail(
 </html>
 HTML;
 
-    $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    $headers = implode("\r\n", [
-        'MIME-Version: 1.0',
-        'Content-Type: text/html; charset=UTF-8',
-        'From: OpenFood <noreply@openfood.fr>',
-        'Reply-To: contact@openfood.fr',
+    $mailRes = sendOpenFoodTransactionalEmail([
+        'toEmail' => $cleanEmail,
+        'toName' => 'Administration OpenFood',
+        'subject' => $subject,
+        'htmlContent' => $htmlBody,
+        'tags' => ['openfood', 'j5_transfers_report'],
     ]);
-
-    return (bool) @mail($cleanEmail, $encodedSubject, $htmlBody, $headers, '-f noreply@openfood.fr');
+    return !empty($mailRes['sent']);
 }
 
 function executeRestaurantTransfersBatch(
@@ -293,9 +303,13 @@ function executeRestaurantTransfersBatch(
     $now = time();
     $restoCache = [];
     $promoCache = [];
+    $manualScheduleCache = [];
+    $accountPayoutsEnabledCache = [];
+    $accountBalanceCache = [];
     $scannedDelivered = 0;
     $eligibleCount = 0;
     $transferredCount = 0;
+    $escrowedCount = 0;
     $skippedNotDueCount = 0;
     $skippedLegacyCount = 0;
     $skippedNoAccountCount = 0;
@@ -303,6 +317,7 @@ function executeRestaurantTransfersBatch(
     $blockedCount = 0;
     $failedCount = 0;
     $totalTransferredCents = 0;
+    $totalEscrowedCents = 0;
     $results = [];
 
     foreach ($docs as $entry) {
@@ -314,7 +329,7 @@ function executeRestaurantTransfersBatch(
         }
         $scannedDelivered++;
 
-        if (fsBool($f, 'restaurantPaid') || trim(fsStr($f, 'restaurantStripeTransferId')) !== '') {
+        if (fsBool($f, 'restaurantPaid')) {
             continue;
         }
 
@@ -370,24 +385,57 @@ function executeRestaurantTransfersBatch(
             continue;
         }
 
-        if (!$bypassDelay && $now < $eligibleAtTs) {
-            $skippedNotDueCount++;
+        $existingTransferId = trim(fsStr($f, 'restaurantStripeTransferId'));
+        $restoStripeId = trim(fsStr($restoFields, 'stripeAccountId'));
+        $isDueForPayout = ($bypassDelay || $now >= $eligibleAtTs);
+
+        // Preview mode avoids all Stripe mutations
+        if ($previewOnly) {
+            if (!$isDueForPayout) {
+                $skippedNotDueCount++;
+                $results[] = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'status' => ($existingTransferId !== '') ? 'escrowed_waiting_j5' : 'not_due_yet',
+                    'transferId' => $existingTransferId !== '' ? $existingTransferId : null,
+                    'destination' => $restoStripeId !== '' ? $restoStripeId : null,
+                    'amountEur' => $split['restaurantEur'],
+                    'eligibleAt' => gmdate('Y-m-d\TH:i:s\Z', $eligibleAtTs),
+                ];
+                continue;
+            }
+            $eligibleCount++;
+            if ($existingTransferId === '' && !preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId)) {
+                $skippedNoAccountCount++;
+                $results[] = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'status' => 'pending_account',
+                    'amountEur' => $split['restaurantEur'],
+                ];
+                continue;
+            }
             $results[] = [
                 'orderId' => $orderId,
+                'restaurantId' => $restoId,
                 'restaurantName' => $restoName,
-                'status' => 'not_due_yet',
+                'transferId' => $existingTransferId !== '' ? $existingTransferId : null,
+                'destination' => $restoStripeId !== '' ? $restoStripeId : null,
+                'status' => 'eligible_preview',
                 'amountEur' => $split['restaurantEur'],
+                'foodAmountEur' => $split['foodAmountEur'],
                 'eligibleAt' => gmdate('Y-m-d\TH:i:s\Z', $eligibleAtTs),
             ];
             continue;
         }
 
-        $eligibleCount++;
-
-        $restoStripeId = trim(fsStr($restoFields, 'stripeAccountId'));
-        if (!preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId)) {
-            $skippedNoAccountCount++;
-            if (!$previewOnly) {
+        // Phase A: Catch-up J+0 escrow transfer into the restaurant's manual-payout Express account (even if < J+5)
+        if ($existingTransferId === '') {
+            if (!preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId)) {
+                if ($isDueForPayout) {
+                    $eligibleCount++;
+                }
+                $skippedNoAccountCount++;
                 firestorePatchFields(
                     $firebaseProjectId,
                     'orders',
@@ -399,46 +447,146 @@ function executeRestaurantTransfersBatch(
                     ],
                     ['restaurantAmount', 'restaurantTransferStatus']
                 );
+                $results[] = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'status' => 'pending_account',
+                    'amountEur' => $split['restaurantEur'],
+                ];
+                continue;
             }
-            $results[] = [
-                'orderId' => $orderId,
-                'restaurantName' => $restoName,
-                'status' => 'pending_account',
-                'amountEur' => $split['restaurantEur'],
-            ];
-            continue;
+
+            $piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
+            if (!$piInfo['ok']) {
+                $failedCount++;
+                $results[] = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'amountEur' => $split['restaurantEur'],
+                    'status' => 'failed',
+                    'error' => $piInfo['error'],
+                ];
+                continue;
+            }
+
+            if (empty($piInfo['hasLegacyTransferData']) && !isset($manualScheduleCache[$restoStripeId])) {
+                $manualScheduleCache[$restoStripeId] = ensureRestaurantManualPayoutSchedule($restoStripeId, $stripeSecretKey);
+            }
+            if (empty($piInfo['hasLegacyTransferData']) && empty($manualScheduleCache[$restoStripeId]['ok'])) {
+                $failedCount++;
+                $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
+                $errMsg = 'Mode manuel non activé sur le compte restaurant : ' . (string) ($manualScheduleCache[$restoStripeId]['error'] ?? 'erreur inconnue');
+                firestorePatchFields(
+                    $firebaseProjectId,
+                    'orders',
+                    $orderId,
+                    $adminToken,
+                    [
+                        'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                        'restaurantTransferStatus' => ['stringValue' => 'failed'],
+                        'restaurantTransferError' => ['stringValue' => mb_substr($errMsg, 0, 500)],
+                        'restaurantTransferLastAttemptAt' => ['timestampValue' => $attemptIso],
+                    ],
+                    ['restaurantAmount', 'restaurantTransferStatus', 'restaurantTransferError', 'restaurantTransferLastAttemptAt']
+                );
+                $results[] = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'amountEur' => $split['restaurantEur'],
+                    'status' => 'failed',
+                    'error' => $errMsg,
+                ];
+                continue;
+            }
+
+            $escrowRes = executeRestaurantEscrowTransferForOrder(
+                $orderId,
+                $f,
+                $restoFields,
+                $promoFields,
+                $piInfo,
+                $stripeSecretKey,
+                $firebaseProjectId,
+                $adminToken,
+                $triggeredBy,
+                true
+            );
+
+            if (!empty($escrowRes['transferred']) && !empty($escrowRes['transferId'])) {
+                $existingTransferId = (string) $escrowRes['transferId'];
+                $escrowedCount++;
+                $totalEscrowedCents += (int) ($escrowRes['amountCents'] ?? $split['restaurantCents']);
+                unset($accountBalanceCache[$restoStripeId]);
+            } else {
+                $escStatus = (string) ($escrowRes['status'] ?? 'failed');
+                if ($escStatus === 'legacy_destination_charge') {
+                    $skippedLegacyCount++;
+                } elseif ($escStatus === 'blocked_refund_or_dispute' || $escStatus === 'payment_not_succeeded') {
+                    $blockedCount++;
+                } elseif ($escStatus === 'pending_account') {
+                    $skippedNoAccountCount++;
+                } else {
+                    $failedCount++;
+                }
+                $entryOut = [
+                    'orderId' => $orderId,
+                    'restaurantName' => $restoName,
+                    'status' => $escStatus,
+                    'amountEur' => $escrowRes['amountEur'] ?? $split['restaurantEur'],
+                ];
+                if (!empty($escrowRes['stripeStatus'])) {
+                    $entryOut['stripeStatus'] = $escrowRes['stripeStatus'];
+                }
+                if (!empty($escrowRes['error'])) {
+                    $entryOut['error'] = $escrowRes['error'];
+                }
+                $results[] = $entryOut;
+                continue;
+            }
         }
 
-        if ($previewOnly) {
+        // Wait until J+5 before releasing escrowed funds to the restaurant's bank account (IBAN)
+        if (!$isDueForPayout) {
+            $skippedNotDueCount++;
             $results[] = [
                 'orderId' => $orderId,
-                'restaurantId' => $restoId,
                 'restaurantName' => $restoName,
-                'destination' => $restoStripeId,
-                'status' => 'eligible_preview',
+                'status' => 'escrowed_waiting_j5',
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId !== '' ? $restoStripeId : null,
                 'amountEur' => $split['restaurantEur'],
-                'foodAmountEur' => $split['foodAmountEur'],
                 'eligibleAt' => gmdate('Y-m-d\TH:i:s\Z', $eligibleAtTs),
             ];
             continue;
         }
 
-        $piInfo = stripeGetPaymentIntentChargeInfo($piId, $stripeSecretKey);
-        if (!$piInfo['ok']) {
+        // Phase B: J+5 IBAN Payout Release from the restaurant's manual-payout Express account
+        $eligibleCount++;
+
+        $trResp = stripeGet('https://api.stripe.com/v1/transfers/' . rawurlencode($existingTransferId), $stripeSecretKey);
+        if ($trResp['error'] !== null || $trResp['httpCode'] < 200 || $trResp['httpCode'] >= 300 || !is_array($trResp['data'])) {
             $failedCount++;
+            $errMsg = 'Lecture transfert impossible : ' . (string) ($trResp['data']['error']['message'] ?? ($trResp['error'] ?? ('HTTP ' . $trResp['httpCode'])));
             $results[] = [
                 'orderId' => $orderId,
                 'restaurantName' => $restoName,
+                'transferId' => $existingTransferId,
                 'amountEur' => $split['restaurantEur'],
                 'status' => 'failed',
-                'error' => $piInfo['error'],
+                'error' => $errMsg,
             ];
             continue;
         }
 
-        // Guard against legacy Destination Charge PaymentIntents so old orders are NEVER paid twice
-        if ($piInfo['hasLegacyTransferData']) {
-            $skippedLegacyCount++;
+        $trData = $trResp['data'];
+        $trAmountCents = max(0, (int) ($trData['amount'] ?? 0));
+        $trReversedCents = max(0, (int) ($trData['amount_reversed'] ?? 0));
+        $netOrderCents = max(0, $trAmountCents - $trReversedCents);
+        if (!preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId) && !empty($trData['destination'])) {
+            $restoStripeId = (string) $trData['destination'];
+        }
+
+        if ($netOrderCents <= 0) {
             firestorePatchFields(
                 $firebaseProjectId,
                 'orders',
@@ -446,108 +594,172 @@ function executeRestaurantTransfersBatch(
                 $adminToken,
                 [
                     'restaurantPaid' => ['booleanValue' => true],
-                    'restaurantTransferStatus' => ['stringValue' => 'legacy_destination_charge'],
+                    'restaurantReversedAmount' => ['doubleValue' => round($trReversedCents / 100.0, 2)],
+                    'restaurantTransferStatus' => ['stringValue' => 'reversed'],
+                    'restaurantTransferError' => ['stringValue' => ''],
                 ],
-                ['restaurantPaid', 'restaurantTransferStatus']
+                ['restaurantPaid', 'restaurantReversedAmount', 'restaurantTransferStatus', 'restaurantTransferError']
             );
             $results[] = [
                 'orderId' => $orderId,
                 'restaurantName' => $restoName,
-                'status' => 'legacy_destination_charge',
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'status' => 'reversed',
+                'amountEur' => 0.0,
             ];
             continue;
         }
 
-        if ($piInfo['status'] !== 'succeeded') {
-            $blockedCount++;
+        $netOrderEur = round($netOrderCents / 100.0, 2);
+
+        if (!preg_match('/^acct_[A-Za-z0-9]+$/', $restoStripeId)) {
+            $skippedNoAccountCount++;
             $results[] = [
                 'orderId' => $orderId,
                 'restaurantName' => $restoName,
-                'amountEur' => $split['restaurantEur'],
-                'status' => 'payment_not_succeeded',
-                'stripeStatus' => $piInfo['status'],
+                'transferId' => $existingTransferId,
+                'status' => 'pending_account',
+                'amountEur' => $netOrderEur,
             ];
             continue;
         }
 
-        if ($piInfo['amountRefunded'] > 0 || $piInfo['disputed']) {
-            $blockedCount++;
-            firestorePatchFields(
-                $firebaseProjectId,
-                'orders',
-                $orderId,
-                $adminToken,
-                ['restaurantTransferStatus' => ['stringValue' => 'blocked_refund_or_dispute']],
-                ['restaurantTransferStatus']
-            );
-            $results[] = [
-                'orderId' => $orderId,
-                'restaurantName' => $restoName,
-                'amountEur' => $split['restaurantEur'],
-                'status' => 'blocked_refund_or_dispute',
-            ];
-            continue;
-        }
-
-        $cleanAlnum = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $orderId));
-        $shortId = strlen($cleanAlnum) >= 8 ? substr($cleanAlnum, 0, 8) : strtoupper($orderId);
-
-        $transferFields = [
-            'amount' => $split['restaurantCents'],
-            'currency' => 'eur',
-            'destination' => $restoStripeId,
-            'transfer_group' => $piInfo['transferGroup'] !== '' ? $piInfo['transferGroup'] : ('order_' . $orderId),
-            'description' => 'OpenFood - Règlement restaurant commande #' . $shortId . ' (J+' . OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS . ')',
-            'metadata[orderId]' => $orderId,
-            'metadata[restaurantId]' => $restoId,
-            'metadata[transferType]' => 'restaurant_j5',
-            'metadata[foodAmountCents]' => (string) $split['foodAmountCents'],
-            'metadata[commissionCents]' => (string) $split['commissionCents'],
-            'metadata[promoFundedBy]' => $split['promoFundedBy'],
-            'metadata[triggeredBy]' => $triggeredBy,
-        ];
-        $useSourceTx = ($piInfo['chargeId'] !== '' && empty($split['requiresPlatformBalanceFunding']));
-        if ($useSourceTx) {
-            $transferFields['source_transaction'] = $piInfo['chargeId'];
-        }
-        $idempotencySuffix = $useSourceTx ? '_src' : '_bal';
-        $idempotencyKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . $idempotencySuffix;
-
-        $stripeResp = stripePost(
-            'https://api.stripe.com/v1/transfers',
-            $stripeSecretKey,
-            $transferFields,
-            ['Idempotency-Key: ' . $idempotencyKey]
-        );
-
-        $respData = $stripeResp['data'] ?? [];
-        if ($useSourceTx && ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id']))) {
-            $firstErrMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ''));
-            $isDestOrCapabilityErr = (stripos($firstErrMsg, 'destination') !== false || stripos($firstErrMsg, 'capabilities') !== false || stripos($firstErrMsg, 'capability') !== false);
-            if (!$isDestOrCapabilityErr) {
-                unset($transferFields['source_transaction']);
-                $fallbackKey = 'order_restaurant_transfer_' . $orderId . '_' . $split['restaurantCents'] . '_bal';
-                $stripeResp = stripePost(
-                    'https://api.stripe.com/v1/transfers',
-                    $stripeSecretKey,
-                    $transferFields,
-                    ['Idempotency-Key: ' . $fallbackKey]
-                );
-                $respData = $stripeResp['data'] ?? [];
+        if (!isset($accountPayoutsEnabledCache[$restoStripeId])) {
+            $acctResp = stripeGet('https://api.stripe.com/v1/accounts/' . rawurlencode($restoStripeId), $stripeSecretKey);
+            if ($acctResp['error'] !== null || $acctResp['httpCode'] < 200 || $acctResp['httpCode'] >= 300 || !is_array($acctResp['data'])) {
+                $accountPayoutsEnabledCache[$restoStripeId] = [
+                    'ok' => false,
+                    'error' => (string) ($acctResp['data']['error']['message'] ?? ($acctResp['error'] ?? ('HTTP ' . $acctResp['httpCode']))),
+                ];
+            } else {
+                $accountPayoutsEnabledCache[$restoStripeId] = [
+                    'ok' => true,
+                    'payoutsEnabled' => ($acctResp['data']['payouts_enabled'] ?? false) === true,
+                ];
             }
         }
-
-        if ($stripeResp['error'] !== null || $stripeResp['httpCode'] < 200 || $stripeResp['httpCode'] >= 300 || empty($respData['id'])) {
+        $acctCheck = $accountPayoutsEnabledCache[$restoStripeId];
+        if (empty($acctCheck['ok'])) {
             $failedCount++;
-            $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
-            $errMsg = (string) ($respData['error']['message'] ?? ($stripeResp['error'] ?? ('HTTP ' . $stripeResp['httpCode'])));
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'amountEur' => $netOrderEur,
+                'status' => 'failed',
+                'error' => 'Lecture compte Express impossible : ' . (string) ($acctCheck['error'] ?? ''),
+            ];
+            continue;
+        }
+        if (empty($acctCheck['payoutsEnabled'])) {
             firestorePatchFields(
                 $firebaseProjectId,
                 'orders',
                 $orderId,
                 $adminToken,
                 [
-                    'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                    'restaurantTransferStatus' => ['stringValue' => 'pending_kyc_iban'],
+                    'restaurantTransferError' => ['stringValue' => 'KYC ou IBAN restaurant non encore validé sur Stripe.'],
+                ],
+                ['restaurantTransferStatus', 'restaurantTransferError']
+            );
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'status' => 'pending_kyc_iban',
+                'amountEur' => $netOrderEur,
+                'reason' => 'payouts_enabled = false',
+            ];
+            continue;
+        }
+
+        if (!isset($manualScheduleCache[$restoStripeId])) {
+            $manualScheduleCache[$restoStripeId] = ensureRestaurantManualPayoutSchedule($restoStripeId, $stripeSecretKey);
+        }
+
+        if (!isset($accountBalanceCache[$restoStripeId])) {
+            $accountBalanceCache[$restoStripeId] = getConnectedAccountAvailableEurCents($restoStripeId, $stripeSecretKey);
+        }
+        $bal = $accountBalanceCache[$restoStripeId];
+        if (empty($bal['ok'])) {
+            $failedCount++;
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'amountEur' => $netOrderEur,
+                'status' => 'failed',
+                'error' => 'Lecture solde compte restaurant impossible : ' . (string) ($bal['error'] ?? ''),
+            ];
+            continue;
+        }
+
+        if ((int) $bal['availableCents'] < $netOrderCents) {
+            $availStr = number_format(((int) $bal['availableCents']) / 100.0, 2, ',', ' ');
+            $pendStr = number_format(((int) $bal['pendingCents']) / 100.0, 2, ',', ' ');
+            $reasonMsg = "Solde dispo {$availStr} € (en attente {$pendStr} €)";
+            firestorePatchFields(
+                $firebaseProjectId,
+                'orders',
+                $orderId,
+                $adminToken,
+                [
+                    'restaurantTransferStatus' => ['stringValue' => 'awaiting_stripe_settlement'],
+                    'restaurantTransferError' => ['stringValue' => mb_substr($reasonMsg, 0, 500)],
+                ],
+                ['restaurantTransferStatus', 'restaurantTransferError']
+            );
+            $results[] = [
+                'orderId' => $orderId,
+                'restaurantName' => $restoName,
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'status' => 'awaiting_stripe_settlement',
+                'amountEur' => $netOrderEur,
+                'reason' => $reasonMsg,
+            ];
+            continue;
+        }
+
+        $shortId = formatTransfersShortOrderId($orderId);
+        $payoutFields = [
+            'amount' => $netOrderCents,
+            'currency' => 'eur',
+            'description' => 'OpenFood - Virement J+' . OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS . ' commande #' . $shortId,
+            'metadata[orderId]' => $orderId,
+            'metadata[restaurantId]' => $restoId,
+            'metadata[transferId]' => $existingTransferId,
+            'metadata[payoutType]' => 'restaurant_j5_payout',
+            'metadata[triggeredBy]' => $triggeredBy,
+        ];
+        $payoutIdempotencyKey = 'order_restaurant_payout_' . $orderId . '_' . $netOrderCents;
+
+        $poResp = stripePost(
+            'https://api.stripe.com/v1/payouts',
+            $stripeSecretKey,
+            $payoutFields,
+            [
+                'Stripe-Account: ' . $restoStripeId,
+                'Idempotency-Key: ' . $payoutIdempotencyKey,
+            ]
+        );
+        $poData = $poResp['data'] ?? [];
+        if ($poResp['error'] !== null || $poResp['httpCode'] < 200 || $poResp['httpCode'] >= 300 || empty($poData['id'])) {
+            $failedCount++;
+            $attemptIso = gmdate('Y-m-d\TH:i:s\Z');
+            $errMsg = (string) ($poData['error']['message'] ?? ($poResp['error'] ?? ('HTTP ' . $poResp['httpCode'])));
+            firestorePatchFields(
+                $firebaseProjectId,
+                'orders',
+                $orderId,
+                $adminToken,
+                [
+                    'restaurantAmount' => ['doubleValue' => floatval($netOrderEur)],
                     'restaurantTransferStatus' => ['stringValue' => 'failed'],
                     'restaurantTransferError' => ['stringValue' => mb_substr($errMsg, 0, 500)],
                     'restaurantTransferLastAttemptAt' => ['timestampValue' => $attemptIso],
@@ -557,14 +769,17 @@ function executeRestaurantTransfersBatch(
             $results[] = [
                 'orderId' => $orderId,
                 'restaurantName' => $restoName,
-                'amountEur' => $split['restaurantEur'],
+                'transferId' => $existingTransferId,
+                'destination' => $restoStripeId,
+                'amountEur' => $netOrderEur,
                 'status' => 'failed',
                 'error' => $errMsg,
             ];
             continue;
         }
 
-        $transferId = (string) $respData['id'];
+        $accountBalanceCache[$restoStripeId]['availableCents'] -= $netOrderCents;
+        $payoutId = (string) $poData['id'];
         $paidAtIso = gmdate('Y-m-d\TH:i:s\Z');
         firestorePatchFields(
             $firebaseProjectId,
@@ -574,10 +789,10 @@ function executeRestaurantTransfersBatch(
             [
                 'restaurantPaid' => ['booleanValue' => true],
                 'restaurantPaidAt' => ['timestampValue' => $paidAtIso],
-                'restaurantAmount' => ['doubleValue' => floatval($split['restaurantEur'])],
+                'restaurantAmount' => ['doubleValue' => floatval($netOrderEur)],
                 'platformShareAmount' => ['doubleValue' => floatval($split['platformGrossEur'])],
                 'feeShareMode' => ['stringValue' => $split['feeShareMode']],
-                'restaurantStripeTransferId' => ['stringValue' => $transferId],
+                'restaurantStripePayoutId' => ['stringValue' => $payoutId],
                 'restaurantTransferStatus' => ['stringValue' => 'transferred'],
                 'restaurantTransferError' => ['stringValue' => ''],
                 'restaurantTransferLastAttemptAt' => ['timestampValue' => $paidAtIso],
@@ -589,7 +804,7 @@ function executeRestaurantTransfersBatch(
                 'restaurantAmount',
                 'platformShareAmount',
                 'feeShareMode',
-                'restaurantStripeTransferId',
+                'restaurantStripePayoutId',
                 'restaurantTransferStatus',
                 'restaurantTransferError',
                 'restaurantTransferLastAttemptAt',
@@ -598,14 +813,15 @@ function executeRestaurantTransfersBatch(
         );
 
         $transferredCount++;
-        $totalTransferredCents += $split['restaurantCents'];
+        $totalTransferredCents += $netOrderCents;
         $results[] = [
             'orderId' => $orderId,
             'restaurantName' => $restoName,
             'status' => 'transferred',
-            'transferId' => $transferId,
+            'transferId' => $existingTransferId,
+            'payoutId' => $payoutId,
             'destination' => $restoStripeId,
-            'amountEur' => $split['restaurantEur'],
+            'amountEur' => $netOrderEur,
         ];
     }
 
@@ -616,6 +832,7 @@ function executeRestaurantTransfersBatch(
         'scannedDelivered' => $scannedDelivered,
         'eligibleCount' => $eligibleCount,
         'transferredCount' => $transferredCount,
+        'escrowedCount' => $escrowedCount,
         'skippedNotDueCount' => $skippedNotDueCount,
         'skippedLegacyCount' => $skippedLegacyCount,
         'skippedNoAccountCount' => $skippedNoAccountCount,
@@ -623,6 +840,7 @@ function executeRestaurantTransfersBatch(
         'blockedCount' => $blockedCount,
         'failedCount' => $failedCount,
         'totalTransferredEur' => round($totalTransferredCents / 100.0, 2),
+        'totalEscrowedEur' => round($totalEscrowedCents / 100.0, 2),
         'results' => $results,
     ];
 
@@ -653,6 +871,7 @@ function executeRestaurantTransfersBatch(
             'scannedDelivered' => ['integerValue' => (string) $scannedDelivered],
             'eligibleCount' => ['integerValue' => (string) $eligibleCount],
             'transferredCount' => ['integerValue' => (string) $transferredCount],
+            'escrowedCount' => ['integerValue' => (string) $escrowedCount],
             'failedCount' => ['integerValue' => (string) $failedCount],
             'lastError' => ['stringValue' => mb_substr($firstError, 0, 500)],
         ];
@@ -664,6 +883,7 @@ function executeRestaurantTransfersBatch(
             'scannedDelivered',
             'eligibleCount',
             'transferredCount',
+            'escrowedCount',
             'failedCount',
             'lastError',
         ];
@@ -702,9 +922,10 @@ if (basename(__FILE__) === basename($_SERVER['SCRIPT_FILENAME'] ?? '')) {
         sendJsonResponse(200, [
             'status' => 'online',
             'service' => 'OpenFood Restaurant J+5 Transfer API',
-            'version' => '1.2',
+            'version' => '2.0',
             'delayDays' => OPENFOOD_RESTAURANT_TRANSFER_DELAY_DAYS,
             'connectMode' => 'separate_charges_and_transfers',
+            'payoutArchitecture' => 'j0_escrow_j5_payout',
             'dailyEmailReport' => true,
         ]);
     }

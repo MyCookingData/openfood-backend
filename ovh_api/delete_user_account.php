@@ -6,6 +6,7 @@
 
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
+require_once __DIR__ . '/_brevo_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -168,6 +169,10 @@ if ($fsHttp !== 200 && $fsHttp !== 404) {
 
 if ($resolvedAuthUid !== null && $resolvedAuthUid !== $targetUid) {
     firestoreDeleteDocument($firebaseProjectId, 'users', $resolvedAuthUid, $adminAccessToken);
+}
+
+if ($email !== '') {
+    brevoDeleteContactIfEnabled($email);
 }
 
 sendJsonResponse(200, [
