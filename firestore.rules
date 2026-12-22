@@ -156,6 +156,20 @@ service cloud.firestore {
 
     match /promo_codes/{promoId} {
       allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentUses']) &&
+        request.resource.data.currentUses == resource.data.currentUses + 1
+      );
+    }
+
+    match /referrals/{referralId} {
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.refereeUid == request.auth.uid
+      );
       allow write: if isAdmin();
     }
 

@@ -7,6 +7,7 @@
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
 require_once __DIR__ . '/_brevo_helpers.php';
+require_once __DIR__ . '/_referral_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -296,6 +297,15 @@ if ($event === 'order_created') {
                     'eventType' => 'driver_available',
                 ],
             ];
+        }
+    }
+
+    // Automatic server-side referral qualification (best-effort, idempotent)
+    if (in_array($orderStatus, [1, 2, 3], true)) {
+        try {
+            referralEvaluateOrderQualification($firebaseProjectId, $orderId, $adminToken, $f);
+        } catch (Throwable $e) {
+            error_log('Referral evaluation warning (notification): ' . $e->getMessage());
         }
     }
 }

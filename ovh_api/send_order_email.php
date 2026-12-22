@@ -6,6 +6,7 @@
 require_once __DIR__ . '/_stripe_config.php';
 require_once __DIR__ . '/_stripe_helpers.php';
 require_once __DIR__ . '/_brevo_helpers.php';
+require_once __DIR__ . '/_referral_helpers.php';
 
 sendCorsAndJsonHeaders();
 handlePreflight();
@@ -576,6 +577,14 @@ if ($type === 'order_delivered') {
 }
 
 firestorePatchFields($firebaseProjectId, 'orders', $orderId, $adminToken, $patchFields, $mask);
+
+if ($type === 'order_delivered' && $orderStatus === 3) {
+    try {
+        referralEvaluateOrderQualification($firebaseProjectId, $orderId, $adminToken, $f);
+    } catch (Throwable $e) {
+        error_log('Referral evaluation warning (email): ' . $e->getMessage());
+    }
+}
 
 sendJsonResponse(200, [
     'success' => true,
