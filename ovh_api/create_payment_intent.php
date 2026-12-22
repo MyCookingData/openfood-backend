@@ -59,27 +59,12 @@ if ($restoResp['httpCode'] === 200 && is_array($restoResp['data']['fields'] ?? n
         $stripeAccountId = $candidate;
     }
 
-    $rawMode = trim(fsStr($f, 'feeShareMode'));
-    if (in_array($rawMode, ['food_only', 'commission', 'full_total'], true)) {
-        $feeShareMode = $rawMode;
-    }
-
-    $rawPercent = fsNum($f, 'platformCommissionPercent');
-    if ($rawPercent !== null && is_finite($rawPercent)) {
-        $platformCommissionPercent = max(0.0, min(100.0, $rawPercent));
-    }
-
-    $rawFixed = fsNum($f, 'platformCommissionFixed');
-    if ($rawFixed !== null && is_finite($rawFixed)) {
-        $platformCommissionFixed = max(0.0, round($rawFixed, 2));
-    }
-
-    $rawStripeFeeMode = trim(fsStr($f, 'stripeFeeMode'));
-    if (in_array($rawStripeFeeMode, ['platform', 'split_50', 'restaurant'], true)) {
-        $stripeFeeMode = $rawStripeFeeMode;
-    }
-
-    $restaurantReceivesDeliveryFee = fsBool($f, 'restaurantReceivesDeliveryFee');
+    $effectiveRule = resolveEffectiveRestaurantFeeRule($f);
+    $feeShareMode = $effectiveRule['feeShareMode'];
+    $platformCommissionPercent = $effectiveRule['platformCommissionPercent'];
+    $platformCommissionFixed = $effectiveRule['platformCommissionFixed'];
+    $stripeFeeMode = $effectiveRule['stripeFeeMode'];
+    $restaurantReceivesDeliveryFee = $effectiveRule['restaurantReceivesDeliveryFee'];
 }
 
 $deliveryFee = (isset($input['deliveryFee']) && is_numeric($input['deliveryFee']))

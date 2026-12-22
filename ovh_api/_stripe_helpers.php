@@ -403,6 +403,71 @@ function firestoreRunQuery(string $projectId, array $structuredQuery, string $ac
 }
 
 /**
+ * Resolves the effective fee-sharing rule for a restaurant, automatically falling back
+ * to the configured standard/fallback rule if a time-limited subscription plan has expired.
+ */
+function resolveEffectiveRestaurantFeeRule(array $restoFields, ?int $nowTs = null): array {
+    $now = $nowTs ?? time();
+    $planId = trim(fsStr($restoFields, 'planId'));
+    $planName = trim(fsStr($restoFields, 'planName'));
+    $durationType = strtolower(trim(fsStr($restoFields, 'planDurationType')));
+    $expiresRaw = fsTimestamp($restoFields, 'planExpiresAt');
+    $planExpired = false;
+
+    if ($durationType === 'until_date' && $expiresRaw !== '') {
+        $expiresTs = strtotime($expiresRaw);
+        if ($expiresTs !== false && $now > $expiresTs) {
+            $planExpired = true;
+        }
+    }
+
+    $modeKey = $planExpired ? 'planFallbackFeeShareMode' : 'feeShareMode';
+    $percentKey = $planExpired ? 'planFallbackCommissionPercent' : 'platformCommissionPercent';
+    $fixedKey = $planExpired ? 'planFallbackCommissionFixed' : 'platformCommissionFixed';
+    $stripeModeKey = $planExpired ? 'planFallbackStripeFeeMode' : 'stripeFeeMode';
+    $deliveryFeeKey = $planExpired ? 'planFallbackReceivesDeliveryFee' : 'restaurantReceivesDeliveryFee';
+
+    $feeShareMode = 'commission';
+    $rawMode = trim(fsStr($restoFields, $modeKey));
+    if (in_array($rawMode, ['food_only', 'commission', 'full_total'], true)) {
+        $feeShareMode = $rawMode;
+    }
+
+    $platformCommissionPercent = 22.0;
+    $rawPercent = fsNum($restoFields, $percentKey);
+    if ($rawPercent !== null && is_finite($rawPercent)) {
+        $platformCommissionPercent = max(0.0, min(100.0, $rawPercent));
+    }
+
+    $platformCommissionFixed = 0.0;
+    $rawFixed = fsNum($restoFields, $fixedKey);
+    if ($rawFixed !== null && is_finite($rawFixed)) {
+        $platformCommissionFixed = max(0.0, round($rawFixed, 2));
+    }
+
+    $stripeFeeMode = 'platform';
+    $rawStripeFeeMode = trim(fsStr($restoFields, $stripeModeKey));
+    if (in_array($rawStripeFeeMode, ['platform', 'split_50', 'restaurant'], true)) {
+        $stripeFeeMode = $rawStripeFeeMode;
+    }
+
+    $restaurantReceivesDeliveryFee = fsBool($restoFields, $deliveryFeeKey);
+
+    return [
+        'feeShareMode' => $feeShareMode,
+        'platformCommissionPercent' => $platformCommissionPercent,
+        'platformCommissionFixed' => $platformCommissionFixed,
+        'stripeFeeMode' => $stripeFeeMode,
+        'restaurantReceivesDeliveryFee' => $restaurantReceivesDeliveryFee,
+        'planId' => $planId,
+        'planName' => $planName,
+        'planDurationType' => $durationType !== '' ? $durationType : 'infinite',
+        'planExpiresAt' => $expiresRaw,
+        'planExpired' => $planExpired,
+    ];
+}
+
+/**
  * Computes authoritative per-order payouts for Separate Charges and Transfers.
  * Restaurant gets products * (1 - commission) [- optional Stripe share] adjusted by promo funding.
  * Driver gets 100% of deliveryFee (0 if Click & Collect or restaurantReceivesDeliveryFee).
@@ -470,31 +535,12 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
         ? $foodNetAmount
         : max(0.0, min($totalEur, $foodNetAmount));
 
-    $feeShareMode = 'commission';
-    $rawMode = trim(fsStr($restoFields, 'feeShareMode'));
-    if (in_array($rawMode, ['food_only', 'commission', 'full_total'], true)) {
-        $feeShareMode = $rawMode;
-    }
-
-    $platformCommissionPercent = 22.0;
-    $rawPercent = fsNum($restoFields, 'platformCommissionPercent');
-    if ($rawPercent !== null && is_finite($rawPercent)) {
-        $platformCommissionPercent = max(0.0, min(100.0, $rawPercent));
-    }
-
-    $platformCommissionFixed = 0.0;
-    $rawFixed = fsNum($restoFields, 'platformCommissionFixed');
-    if ($rawFixed !== null && is_finite($rawFixed)) {
-        $platformCommissionFixed = max(0.0, round($rawFixed, 2));
-    }
-
-    $stripeFeeMode = 'platform';
-    $rawStripeFeeMode = trim(fsStr($restoFields, 'stripeFeeMode'));
-    if (in_array($rawStripeFeeMode, ['platform', 'split_50', 'restaurant'], true)) {
-        $stripeFeeMode = $rawStripeFeeMode;
-    }
-
-    $restaurantReceivesDeliveryFee = fsBool($restoFields, 'restaurantReceivesDeliveryFee');
+    $effectiveRule = resolveEffectiveRestaurantFeeRule($restoFields);
+    $feeShareMode = $effectiveRule['feeShareMode'];
+    $platformCommissionPercent = $effectiveRule['platformCommissionPercent'];
+    $platformCommissionFixed = $effectiveRule['platformCommissionFixed'];
+    $stripeFeeMode = $effectiveRule['stripeFeeMode'];
+    $restaurantReceivesDeliveryFee = $effectiveRule['restaurantReceivesDeliveryFee'];
 
     $deliveryAddress = trim(fsStr($orderFields, 'deliveryAddress'));
     $isClickAndCollect = ($deliveryAddress === '' || mb_strtolower($deliveryAddress) === 'à emporter');
@@ -573,6 +619,9 @@ function computeAuthoritativeOrderSplit(array $orderFields, array $restoFields =
         'feeShareMode' => $feeShareMode,
         'platformCommissionPercent' => $platformCommissionPercent,
         'stripeFeeMode' => $stripeFeeMode,
+        'planId' => $effectiveRule['planId'],
+        'planName' => $effectiveRule['planName'],
+        'planExpired' => $effectiveRule['planExpired'],
         'isClickAndCollect' => $isClickAndCollect,
         'promoFundedBy' => $promoFundedBy,
         'promoTarget' => $promoTarget,

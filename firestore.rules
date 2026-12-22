@@ -44,11 +44,48 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 1. RESTAURANTS
+    // 1. RESTAURANTS & PALIERS / FORMULES
     // =========================================================================
+    match /restaurant_plans/{planId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
     match /restaurants/{restaurantId} {
       allow read: if true;
-      allow write: if isRestaurateur(restaurantId) || isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isRestaurateur(restaurantId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'planId',
+          'planName',
+          'planBadgeLabel',
+          'planBadgeColor',
+          'planBadgeIcon',
+          'planSubscriptionPrice',
+          'planBillingCycle',
+          'planDurationType',
+          'planStartedAt',
+          'planExpiresAt',
+          'planHighlightPriority',
+          'planFeaturedInApp',
+          'planCommunicationLevel',
+          'planCommunicationPostsPerMonth',
+          'planCommunicationPushPerMonth',
+          'planCommunicationDetails',
+          'planCustomPerks',
+          'planFallbackFeeShareMode',
+          'planFallbackCommissionPercent',
+          'planFallbackCommissionFixed',
+          'planFallbackStripeFeeMode',
+          'planFallbackReceivesDeliveryFee',
+          'feeShareMode',
+          'platformCommissionPercent',
+          'platformCommissionFixed',
+          'stripeFeeMode',
+          'restaurantReceivesDeliveryFee'
+        ])
+      );
     }
 
     // =========================================================================
@@ -103,7 +140,7 @@ service cloud.firestore {
           resource.data.livreurId == request.auth.uid || 
           resource.data.status in [1, 2]
         )) ||
-        (resource.data.userId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cancellationReason', 'isCancelledByCustomer']))
+        (resource.data.userId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cancellationReason', 'isCancelledByCustomer', 'clientRating', 'driverRating', 'reviewComment', 'reviewedAt']))
       );
       
       allow delete: if isAdmin();
