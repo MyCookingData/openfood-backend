@@ -144,9 +144,16 @@ function requireAdminAuth(string $firebaseWebApiKey, string $firebaseProjectId):
     if ($callerDoc['httpCode'] !== 200 || !is_array($callerDoc['data']['fields'] ?? null)) {
         sendJsonResponse(403, ['success' => false, 'error' => 'Profil administrateur introuvable.']);
     }
-    $callerRole = strtolower(trim(fsStr($callerDoc['data']['fields'], 'role')));
-    if ($callerRole !== 'admin') {
+    $callerFields = $callerDoc['data']['fields'];
+    $callerRole = strtolower(trim(fsStr($callerFields, 'role')));
+    $callerIsAdminFlag = isset($callerFields['isAdmin']['booleanValue']) && $callerFields['isAdmin']['booleanValue'] === true;
+    if ($callerRole !== 'admin' && $callerRole !== 'superadmin' && $callerRole !== '99' && !$callerIsAdminFlag) {
         sendJsonResponse(403, ['success' => false, 'error' => 'Action réservée aux administrateurs.']);
+    }
+    $callerIsActive = !isset($callerFields['isActive']['booleanValue']) || $callerFields['isActive']['booleanValue'] !== false;
+    $callerStatus = strtolower(trim(fsStr($callerFields, 'status')));
+    if (!$callerIsActive || $callerStatus === 'disabled' || $callerStatus === 'inactive') {
+        sendJsonResponse(403, ['success' => false, 'error' => 'Ce compte administrateur est désactivé.']);
     }
 
     return [
